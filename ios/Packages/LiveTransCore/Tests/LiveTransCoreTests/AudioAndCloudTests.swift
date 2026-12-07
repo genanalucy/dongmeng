@@ -1,0 +1,190 @@
+import XCTest
+@testable import LiveTransCore
+
+final class PCMPacketizerTests: XCTestCase {
+    func testEmitsFixedPacketsAndKeepsRemainder() {
+        var packetizer = PCMPacketizer()
+        XCTAssertTrue(packetizer.append(Array(repeating: 1, count: 1_000)).isEmpty)
+        let packets = packetizer.append(Array(repeating: 2, count: 2_000))
+        XCTAssertEqual(packets.count, 2)
+        XCTAssertTrue(packets.allSatisfy { $0.count == AudioFormat.bytesPerPacket })
+        let tail = packetizer.flush()
+        XCTAssertEqual(tail?.count, AudioFormat.bytesPerPacket)
+        XCTAssertNil(packetizer.flush())
+    }
+
+    func testLittleEndianRoundTrip() {
+        let samples: [Int16] = [0, 1, -1, .max, .min, 258]
+        let data = PCMPacketizer.encode(samples)
+        XCTAssertEqual(Array(data.prefix(4)), [0x00, 0x00, 0x01, 0x00])
+        XCTAssertEqual(PCMPacketizer.decode(data), samples)
+    }
+}
+
+final class EndpointTests: XCTestCase {
+    func testSocketURLFollowsScheme() {
+        XCTAssertEqual(Endpoints.translationSocketURL(for: URL(string: "https://example.com")!).absoluteString, "wss://example.com/ws/translate")
+        XCTAssertEqual(Endpoints.translationSocketURL(for: URL(string: "http://10.0.0.2:8080/x?y=1")!).absoluteString, "ws://10.0.0.2:8080/ws/translate")
+    }
+}
+
+private final class FakeTransport: HTTPTransport, @unchecked Sendable {
+    var responses: [(Int, String)]
+    var requests: [URLRequest] = []
+    init(_ responses: [(Int, String)]) { self.responses = responses }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let (status, body) = responses.removeFirst()
+        return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+final class CloudAPIClientTests: XCTestCase {
+    let base = URL(string: "https://api.example.com")!
+
+    func testLoginStoresTokens() async throws {
+        let store = InMemoryTokenStore()
+        let transport = FakeTransport([(200, #"{"access_token":"a1","refresh_token":"r1"}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        try await client.login(identifier: "jason", password: "pw")
+        XCTAssertEqual(store.read(), AuthTokens(accessToken: "a1", refreshToken: "r1"))
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/auth/login")
+        let body = try XCTUnwrap(transport.requests.first?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["identifier": "jason", "password": "pw"])
+    }
+
+    func testCreatesSessionAndDecodesGrant() async throws {
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "a", refreshToken: "r"))
+        let transport = FakeTransport([(201, #"{"session_id":"s","user_id":"u","install_id":"i","token":"t","expires_at":"x"}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        let grant = try await client.createTranslationSession(installId: "i")
+        XCTAssertEqual(grant, TranslationSessionGrant(sessionId: "s", userId: "u", installId: "i", token: "t"))
+        XCTAssertEqual(transport.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer a")
+        let body = try XCTUnwrap(transport.requests.first?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["install_id": "i"])
+    }
+
+    func testRefreshesOnceAfter401() async throws {
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "old", refreshToken: "r"))
+        let transport = FakeTransport([
+            (401, #"{"error":"unauthorized"}"#),
+            (200, #"{"access_token":"new","refresh_token":"r2"}"#),
+            (201, #"{"session_id":"s","user_id":"u","install_id":"i","token":"t"}"#),
+        ])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        _ = try await client.createTranslationSession(installId: "i")
+        XCTAssertEqual(store.read()?.accessToken, "new")
+        XCTAssertEqual(transport.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer new")
+    }
+
+    func testClearsTokensWhenRefreshFails() async {
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "old", refreshToken: "r"))
+        let transport = FakeTransport([(401, "{}"), (401, #"{"error":"invalid_refresh"}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        do {
+            _ = try await client.createTranslationSession(installId: "i")
+            XCTFail("expected error")
+        } catch let error as CloudAPIError {
+            XCTAssertTrue(error.requiresLogin)
+        } catch { XCTFail("\(error)") }
+        XCTAssertNil(store.read())
+    }
+
+    func testSignInWithAppleSendsRawNonceAndStoresTokens() async throws {
+        let store = InMemoryTokenStore()
+        let transport = FakeTransport([(200, #"{"access_token":"a","refresh_token":"r","token_type":"Bearer","expires_in":900,"created":true}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        let created = try await client.signInWithApple(identityToken: "jwt", rawNonce: "raw")
+        XCTAssertTrue(created)
+        XCTAssertEqual(store.read(), AuthTokens(accessToken: "a", refreshToken: "r"))
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/auth/apple")
+        XCTAssertNil(transport.requests.first?.value(forHTTPHeaderField: "Authorization"))
+        let body = try XCTUnwrap(transport.requests.first?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["identity_token": "jwt", "nonce": "raw"])
+    }
+
+    func testSubmitPurchasesDecodesSubscription() async throws {
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "a", refreshToken: "r"))
+        let transport = FakeTransport([(200, #"{"subscription":{"plan":"max","product_id":"com.livetrans.max.yearly","expires_at":"2027-11-25T10:00:00Z","original_transaction_id":"1"},"applied":1,"skipped":2}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        let result = try await client.submitPurchases(signedTransactions: ["jws1", "jws2"])
+        XCTAssertEqual(result.subscription.plan, .max)
+        XCTAssertEqual(result.subscription.productId, "com.livetrans.max.yearly")
+        XCTAssertEqual(result.subscription.expiresAt, ISO8601DateFormatter().date(from: "2027-11-25T10:00:00Z"))
+        XCTAssertEqual(result.applied, 1)
+        XCTAssertEqual(result.skipped, 2)
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/purchases/apple")
+        let body = try XCTUnwrap(transport.requests.first?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: [String]], ["signed_transactions": ["jws1", "jws2"]])
+    }
+
+    func testCurrentSubscriptionFreeAndFractionalDates() async throws {
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "a", refreshToken: "r"))
+        let transport = FakeTransport([(200, #"{"plan":"free"}"#), (200, #"{"plan":"pro","expires_at":"2026-12-25T00:00:00.123Z"}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        let free = try await client.currentSubscription()
+        XCTAssertEqual(free, .free)
+        let pro = try await client.currentSubscription()
+        XCTAssertEqual(pro.plan, .pro)
+        XCTAssertNotNil(pro.expiresAt)
+    }
+
+    func testAppleNonceHashMatchesServerContract() {
+        XCTAssertEqual(AppleNonce.sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let nonce = AppleNonce.random()
+        XCTAssertEqual(nonce.raw.count, 32)
+        XCTAssertNotEqual(nonce.raw, AppleNonce.random().raw)
+        XCTAssertEqual(nonce.hashed, AppleNonce.sha256Hex(nonce.raw))
+    }
+
+    func testLanguagesIsPublicGetAndDecodes() async throws {
+        // 已登录也不带令牌：语言清单是公开接口。
+        let store = InMemoryTokenStore(AuthTokens(accessToken: "a", refreshToken: "r"))
+        let transport = FakeTransport([(200, #"{"version":"3f2a9c01b7de","languages":[{"code":"zh"},{"code":"en"},{"code":"fr"},{"code":"vi"}]}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: store, transport: transport)
+        let list = try await client.languages()
+        XCTAssertEqual(list, SupportedLanguageList(version: "3f2a9c01b7de", codes: ["zh", "en", "fr", "vi"]))
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.url?.path, "/api/v1/languages")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(request.httpBody)
+    }
+
+    func testLanguagesAcceptsIntegerVersionAndWorksLoggedOut() async throws {
+        let transport = FakeTransport([(200, #"{"version":7,"languages":[{"code":"zh"},{"code":"ja"}]}"#)])
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore(), transport: transport)
+        let list = try await client.languages()
+        XCTAssertEqual(list.version, "7")
+        XCTAssertEqual(list.codes, ["zh", "ja"])
+    }
+
+    func testLanguagesSurfacesHTTPFailure() async {
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore(), transport: FakeTransport([(503, "")]))
+        do {
+            _ = try await client.languages()
+            XCTFail("expected error")
+        } catch let error as CloudAPIError {
+            XCTAssertEqual(error.statusCode, 503)
+        } catch { XCTFail("\(error)") }
+    }
+
+    func testLanguagesRejectsMalformedBody() async {
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore(), transport: FakeTransport([(200, #"{"languages":["zh","en"]}"#)]))
+        do {
+            _ = try await client.languages()
+            XCTFail("expected decoding error")
+        } catch is DecodingError {
+        } catch { XCTFail("\(error)") }
+    }
+
+    func testSurfacesServerErrorCode() async {
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore(), transport: FakeTransport([(429, #"{"error":"rate_limited"}"#)]))
+        do {
+            try await client.login(identifier: "a", password: "b")
+            XCTFail("expected error")
+        } catch let error as CloudAPIError {
+            XCTAssertEqual(error, CloudAPIError(statusCode: 429, code: "rate_limited"))
+        } catch { XCTFail("\(error)") }
+    }
+}

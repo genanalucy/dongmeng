@@ -1,0 +1,137 @@
+import SwiftUI
+
+/// 设计规范（02_设计规范/设计规范.html）里的颜色。全 App 只用深色暖灰。
+enum LT {
+    enum Color {
+        static let scrim = SwiftUI.Color(hex: 0x090909)
+        static let page = SwiftUI.Color(hex: 0x151515)
+        static let well = SwiftUI.Color(hex: 0x1B1B1A)
+        static let panel = SwiftUI.Color(hex: 0x1E1E1D)
+        static let sheet = SwiftUI.Color(hex: 0x1F1F1E)
+        static let card = SwiftUI.Color(hex: 0x20201F)
+        static let pressed = SwiftUI.Color(hex: 0x2A2A29)
+        static let hairline = SwiftUI.Color(hex: 0x30302F)
+        static let divider = SwiftUI.Color(hex: 0x363635)
+        static let primaryButton = SwiftUI.Color(hex: 0xF9F9F7)
+
+        static let title = SwiftUI.Color.white
+        static let text = SwiftUI.Color(hex: 0xF9F9F7)
+        static let icon = SwiftUI.Color(hex: 0xC3C2B7)
+        static let archiveSecondary = SwiftUI.Color(hex: 0xB6B5AB)
+        static let value = SwiftUI.Color(hex: 0x99999F)
+        static let secondary = SwiftUI.Color(hex: 0x97958D)
+        static let chevron = SwiftUI.Color(hex: 0x898781)
+        static let muted = SwiftUI.Color(hex: 0x72716C)
+        static let placeholder = SwiftUI.Color(hex: 0x6B6A64)
+        static let disabled = SwiftUI.Color(hex: 0x4A4946)
+
+        static let accent = SwiftUI.Color(hex: 0xF9804F)
+        static let accentLight = SwiftUI.Color(hex: 0xFFA27D)
+        static let danger = SwiftUI.Color(hex: 0xEB544D)
+        static let success = SwiftUI.Color(hex: 0x30D158)
+
+        /// 浅色芯片上的字（选中字母、选中的语言名）。
+        static let onLight = SwiftUI.Color(hex: 0x151515)
+        /// 菜单键的磨砂填充。
+        static let glassTint = SwiftUI.Color(hex: 0xF9F9F7, opacity: 0.2)
+        static let raised = SwiftUI.Color(hex: 0x3A3A3A)
+    }
+
+    /// 设计规范 §5 的动效曲线。减弱动态效果时退成几乎瞬间完成。
+    enum Motion {
+        static func press(_ reduceMotion: Bool) -> Animation {
+            reduceMotion ? .linear(duration: 0.01) : .timingCurve(0.2, 0.8, 0.3, 1, duration: 0.2)
+        }
+
+        static func expand(_ reduceMotion: Bool) -> Animation {
+            reduceMotion ? .linear(duration: 0.01) : .timingCurve(0.22, 1, 0.36, 1, duration: 0.4)
+        }
+
+        static func swap(_ reduceMotion: Bool) -> Animation {
+            reduceMotion ? .linear(duration: 0.01) : .timingCurve(0.22, 1, 0.36, 1, duration: 0.45)
+        }
+
+        static func letter(_ reduceMotion: Bool) -> Animation {
+            reduceMotion ? .linear(duration: 0.01) : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3)
+        }
+    }
+
+    /// 玻璃边（466:31136 菜单键量出来的）：大约 0.75pt，左上最亮，右下还有一圈淡的反光。
+    /// 角度从 3 点钟顺时针，和取样一致。菜单键和顶栏状态胶囊共用。
+    static let glassEdgeStops: [Gradient.Stop] = [
+        .init(color: SwiftUI.Color.white.opacity(0.24), location: 0.00),
+        .init(color: SwiftUI.Color.white.opacity(0.39), location: 0.125),
+        .init(color: SwiftUI.Color.white.opacity(0.24), location: 0.25),
+        .init(color: SwiftUI.Color.white.opacity(0.02), location: 0.38),
+        .init(color: SwiftUI.Color.white.opacity(0.22), location: 0.50),
+        .init(color: SwiftUI.Color.white.opacity(0.55), location: 0.62),
+        .init(color: SwiftUI.Color.white.opacity(0.50), location: 0.70),
+        .init(color: SwiftUI.Color.white.opacity(0.22), location: 0.78),
+        .init(color: SwiftUI.Color.white.opacity(0.06), location: 0.90),
+        .init(color: SwiftUI.Color.white.opacity(0.24), location: 1.00),
+    ]
+
+    static var glassEdge: AngularGradient {
+        AngularGradient(stops: glassEdgeStops, center: .center, startAngle: .degrees(0), endAngle: .degrees(360))
+    }
+
+    /// 原型是 532 宽，393 pt 的 iPhone 上统一乘这个系数还原到 pt。
+    static let scale: CGFloat = 393.0 / 532.0
+    /// 页面左右边距 22 → pt。
+    static let margin: CGFloat = 22 * scale
+}
+
+extension Color {
+    init(hex: UInt32, opacity: Double = 1) {
+        self.init(.sRGB,
+                  red: Double((hex >> 16) & 0xFF) / 255,
+                  green: Double((hex >> 8) & 0xFF) / 255,
+                  blue: Double(hex & 0xFF) / 255,
+                  opacity: opacity)
+    }
+}
+
+extension View {
+    /// 液态玻璃：iOS 26 用系统 glassEffect，旧系统退回到半透明材质。
+    @ViewBuilder
+    func ltGlass<S: Shape>(in shape: S) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background(.ultraThinMaterial, in: shape)
+        }
+        #else
+        self.background(.ultraThinMaterial, in: shape)
+        #endif
+    }
+}
+
+/// 按下缩到 0.96，曲线见 `LT.Motion.press`。
+struct LTPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(LT.Motion.press(reduceMotion), value: configuration.isPressed)
+    }
+}
+
+/// 圆形玻璃按键（菜单键、返回键等），设计稿 52 → 38 pt。
+struct GlassCircleButton: View {
+    let systemImage: String
+    var action: () -> Void = {}
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(LT.Color.text)
+                .frame(width: 44, height: 44)
+                .ltGlass(in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
