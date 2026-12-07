@@ -1,0 +1,152 @@
+import Foundation
+import StoreKit
+import LiveTransCore
+
+/// App Store 订阅：显示价格、购买、恢复购买、监听续订。
+/// 每笔交易都交给后端校验后才算开通；后端确认后才调用 finish()，避免丢单。
+@MainActor
+final class SubscriptionStore: ObservableObject {
+    enum Period: String, CaseIterable, Identifiable {
+        case monthly, yearly
+        var id: String { rawValue }
+        var title: String { self == .monthly ? "按月" : "按年" }
+    }
+
+    /// App Store Connect 里要建的商品（同一个订阅群组，Max 等级高于 Pro）。
+    enum ProductID {
+        static let proMonthly = "com.livetrans.pro.monthly"
+        static let proYearly = "com.livetrans.pro.yearly"
+        static let maxMonthly = "com.livetrans.max.monthly"
+        static let maxYearly = "com.livetrans.max.yearly"
+        static let all = [proMonthly, proYearly, maxMonthly, maxYearly]
+
+        static func id(plan: CloudSubscription.Plan, period: Period) -> String? {
+            switch (plan, period) {
+            case (.pro, .monthly): return proMonthly
+            case (.pro, .yearly): return proYearly
+            case (.max, .monthly): return maxMonthly
+            case (.max, .yearly): return maxYearly
+            case (.free, _): return nil
+            }
+        }
+    }
+
+    @Published private(set) var products: [String: Product] = [:]
+    @Published private(set) var status: CloudSubscription = .free
+    @Published private(set) var busy = false
+    @Published var message: String?
+
+    private let api: CloudAPIClient?
+    private var userID: UUID?
+    private var updates: Task<Void, Never>?
+
+    init(api: CloudAPIClient?) {
+        self.api = api
+    }
+
+    /// 截图和预览用：不连 App Store 和后端。
+    static func preview(status: CloudSubscription = .free) -> SubscriptionStore {
+        let store = SubscriptionStore(api: nil)
+        store.status = status
+        return store
+    }
+
+    /// 登录后调用：取用户 ID、商品价格、当前订阅，并开始监听续订和家人共享等外部交易。
+    func start() async {
+        guard let api else { return }
+        if updates == nil {
+            updates = Task { [weak self] in
+                for await update in Transaction.updates {
+                    await self?.handle(update)
+                }
+            }
+        }
+        if let user = try? await api.me() { userID = UUID(uuidString: user.id) }
+        await loadProducts()
+        if let current = try? await api.currentSubscription() { status = current }
+    }
+
+    func loadProducts() async {
+        do {
+            let loaded = try await Product.products(for: ProductID.all)
+            products = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+        } catch {
+            products = [:]
+        }
+    }
+
+    func product(plan: CloudSubscription.Plan, period: Period) -> Product? {
+        ProductID.id(plan: plan, period: period).flatMap { products[$0] }
+    }
+
+    func purchase(_ product: Product) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            var options: Set<Product.PurchaseOption> = []
+            if let userID { options.insert(.appAccountToken(userID)) }
+            switch try await product.purchase(options: options) {
+            case .success(let verification):
+                await handle(verification)
+            case .pending:
+                message = "购买等待确认（例如需要家长批准），确认后会自动开通"
+            case .userCancelled:
+                break
+            @unknown default:
+                break
+            }
+        } catch {
+            message = "购买没有完成，请重试"
+        }
+    }
+
+    /// 恢复购买：先让 App Store 同步，再把当前所有有效交易交给后端。
+    func restore() async {
+        guard !busy, let api else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await AppStore.sync()
+            var signed: [String] = []
+            for await entitlement in Transaction.currentEntitlements {
+                if case .verified = entitlement { signed.append(entitlement.jwsRepresentation) }
+            }
+            guard !signed.isEmpty else {
+                message = "没有找到可以恢复的购买"
+                return
+            }
+            let result = try await api.submitPurchases(signedTransactions: Array(signed.prefix(20)))
+            status = result.subscription
+            message = result.subscription.plan == .free ? "没有找到可以恢复的购买" : "已恢复 \(result.subscription.plan.displayName) 订阅"
+        } catch {
+            message = AppModel.describe(error)
+        }
+    }
+
+    private func handle(_ verification: VerificationResult<Transaction>) async {
+        guard case .verified(let transaction) = verification else {
+            message = "这笔购买没有通过 App Store 校验"
+            return
+        }
+        guard let api else { return }
+        do {
+            let result = try await api.submitPurchases(signedTransactions: [verification.jwsRepresentation])
+            status = result.subscription
+            await transaction.finish()
+        } catch {
+            // 不 finish：下次启动 Transaction.updates 会再给一次，后端恢复后自动补开通。
+            message = AppModel.describe(error)
+        }
+    }
+}
+
+extension CloudSubscription.Plan {
+    var displayName: String {
+        switch self {
+        case .free: return "免费版"
+        case .pro: return "Pro"
+        case .max: return "Max"
+        }
+    }
+}

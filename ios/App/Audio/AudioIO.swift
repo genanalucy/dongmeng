@@ -1,0 +1,108 @@
+import AVFoundation
+import LiveTransCore
+
+/// 麦克风收音：把硬件格式转换成 16 kHz 单声道 PCM16 交给回调。
+final class AudioCapture {
+    private let engine = AVAudioEngine()
+    private var converter: AVAudioConverter?
+    private let target = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                       sampleRate: Double(AudioFormat.sampleRate),
+                                       channels: 1, interleaved: true)!
+    /// 在音频线程上回调。
+    var onSamples: (([Int16]) -> Void)?
+
+    func start() throws {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        converter = AVAudioConverter(from: format, to: target)
+        input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
+            self?.convert(buffer)
+        }
+        engine.prepare()
+        try engine.start()
+    }
+
+    func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    private func convert(_ buffer: AVAudioPCMBuffer) {
+        guard let converter else { return }
+        let ratio = target.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var supplied = false
+        var error: NSError?
+        converter.convert(to: output, error: &error) { _, status in
+            if supplied {
+                status.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            status.pointee = .haveData
+            return buffer
+        }
+        guard error == nil, let channel = output.int16ChannelData, output.frameLength > 0 else { return }
+        onSamples?(Array(UnsafeBufferPointer(start: channel[0], count: Int(output.frameLength))))
+    }
+}
+
+/// 播报译文：翻译服务推来的二进制帧是 16 kHz 单声道 PCM16。
+final class TTSPlayer {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private let format = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFormat.sampleRate), channels: 1)!
+    private var pending = 0
+    /// 播放队列清空时回调（主线程），用来恢复收音，避免把自己的播报录回去。
+    var onDrained: (() -> Void)?
+
+    init() {
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+    }
+
+    var isPlaying: Bool { pending > 0 }
+
+    func enqueue(_ data: Data) {
+        let samples = PCMPacketizer.decode(data)
+        guard !samples.isEmpty,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = buffer.floatChannelData else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for (index, sample) in samples.enumerated() { channel[0][index] = Float(sample) / 32_768 }
+        if !engine.isRunning { try? engine.start() }
+        pending += 1
+        node.scheduleBuffer(buffer) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pending -= 1
+                if self.pending == 0 { self.onDrained?() }
+            }
+        }
+        if !node.isPlaying { node.play() }
+    }
+
+    func stop() {
+        node.stop()
+        engine.stop()
+        pending = 0
+    }
+}
+
+enum AudioSessionSetup {
+    /// 收音 + 播报同时进行；允许蓝牙耳机播报（A2DP），默认用手机麦克风收音。
+    static func activate() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .defaultToSpeaker])
+        try session.setActive(true)
+    }
+
+    static func deactivate() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    static func requestMicrophone() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+}

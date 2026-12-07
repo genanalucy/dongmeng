@@ -1,0 +1,96 @@
+import SwiftUI
+
+/// 登录 · 输入邮箱。
+/// 设计稿是「邮箱 + 6 位验证码」，但同事的后端现在只有「用户名或邮箱 + 密码」，
+/// 所以这一版先用密码登录接通后端，验证码登录等后端补接口再换（见 docs/后端接口差距.md）。
+struct EmailLoginView: View {
+    @EnvironmentObject private var app: AppModel
+    var onBack: () -> Void = {}
+
+    @State private var identifier = ""
+    @State private var password = ""
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focused: Field?
+    private enum Field { case identifier, password }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            GlassCircleButton(systemImage: "chevron.left", action: onBack)
+                .padding(.top, 8)
+            Text("用邮箱登录")
+                .font(.system(size: 34, weight: .semibold))
+                .foregroundStyle(LT.Color.title)
+                .padding(.top, 28)
+            Text("暂时使用账户密码登录，验证码登录等后端接口上线后启用")
+                .font(.system(size: 15))
+                .foregroundStyle(LT.Color.secondary)
+                .padding(.top, 8)
+
+            VStack(spacing: 12) {
+                field("邮箱或用户名", text: $identifier, secure: false, focus: .identifier)
+                    .textContentType(.username)
+                    .keyboardType(.emailAddress)
+                field("密码", text: $password, secure: true, focus: .password)
+                    .textContentType(.password)
+            }
+            .padding(.top, 28)
+
+            if let error {
+                Text(error)
+                    .font(.system(size: 14))
+                    .foregroundStyle(LT.Color.danger)
+                    .padding(.top, 12)
+            }
+
+            Spacer()
+
+            Button(action: submit) {
+                ZStack {
+                    if busy { ProgressView().tint(LT.Color.page) }
+                    else { Text("登录").font(.system(size: 17, weight: .medium)) }
+                }
+                .foregroundStyle(LT.Color.page)
+                .frame(maxWidth: .infinity).frame(height: 52)
+                .background(canSubmit ? LT.Color.primaryButton : LT.Color.disabled, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSubmit)
+            .padding(.bottom, 12)
+        }
+        .padding(.horizontal, LT.margin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(LT.Color.page)
+    }
+
+    private var canSubmit: Bool { !busy && !identifier.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty }
+
+    private func field(_ placeholder: String, text: Binding<String>, secure: Bool, focus: Field) -> some View {
+        Group {
+            if secure { SecureField("", text: text, prompt: Text(placeholder).foregroundColor(LT.Color.placeholder)) }
+            else { TextField("", text: text, prompt: Text(placeholder).foregroundColor(LT.Color.placeholder)) }
+        }
+        .focused($focused, equals: focus)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .font(.system(size: 17))
+        .foregroundStyle(LT.Color.text)
+        .tint(LT.Color.accent)
+        .padding(.horizontal, 18)
+        .frame(height: 52)
+        .background(LT.Color.page, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .stroke(focused == focus ? LT.Color.accent : LT.Color.divider, lineWidth: 1.1))
+    }
+
+    private func submit() {
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do { try await app.login(identifier: identifier, password: password) }
+            catch { self.error = app.message(for: error) }
+        }
+    }
+}

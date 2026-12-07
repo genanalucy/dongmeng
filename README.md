@@ -23,6 +23,7 @@ Android 实时翻译项目，包含单人同传、面对面翻译、账户与云
 
 ```text
 android/                 Android 主产品
+ios/                     iOS 客户端（SwiftUI，含 Figma 定稿图）
 agent/                   实时翻译服务（Go，不是编码代理配置）
 cloud-api/               账户、权益、会话、历史和更新 API
   admin-web/             内部运营管理后台

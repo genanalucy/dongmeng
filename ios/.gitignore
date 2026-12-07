@@ -1,0 +1,20 @@
+# Xcode / XcodeGen 生成物
+*.xcodeproj/
+*.xcworkspace/
+!Packages/**/*.xcworkspace/
+App/Info.plist
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.xcuserstate
+xcuserdata/
+.sim-udid
+build.log
+screenshots/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+ci-shots/
+App/LiveTrans.entitlements

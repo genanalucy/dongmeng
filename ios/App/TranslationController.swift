@@ -1,0 +1,350 @@
+import Foundation
+import LiveTransCore
+
+/// 一次翻译会话：向 Cloud API 申请令牌 → 连翻译服务 WebSocket → 推音频、收字幕和播报。
+@MainActor
+final class TranslationController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case connecting
+        case listening
+        case failed(String)
+    }
+
+    /// 面对面里谁在说：`near` 是拿手机的人（说源语言），`far` 是对面的人（说目标语言）。单向播报一律 `near`。
+    enum Side: Equatable {
+        case near, far
+    }
+
+    struct Line: Identifiable, Equatable {
+        let id = UUID()
+        var side: Side = .near
+        var segmentId: Int64?
+        var source: String
+        var translation: String
+        /// 译文定稿的时间。还没定稿是 nil。
+        var completedAt: Date?
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    /// 这次会话是谁在说（面对面切换说话方时会变）。
+    @Published private(set) var side: Side = .near
+    @Published private(set) var lines: [Line] = []
+    /// 顶栏状态胶囊：录音（存档）标记、暂停、会话总时长。见 `SessionStatus`。
+    @Published private(set) var status = SessionStatus()
+
+    var isActive: Bool { phase == .connecting || phase == .listening }
+    /// 这段对话要存档：录音中定稿的句子随时写进存档（`recordIfNeeded`）。
+    var isRecording: Bool { status.isRecording }
+    /// 麦克风停了，会话还在（没有 finish、没有 /end）。
+    var isPaused: Bool { status.isPaused }
+    /// 胶囊该显示哪一态；只有会话已经在收音（`.listening`）时才有。
+    var capsuleState: SessionStatus.Capsule? { phase == .listening ? status.capsule : nil }
+    /// 会话总时长 `mm:ss`（墙钟时间，暂停期间也算）。
+    func elapsedText(at now: Date = Date()) -> String { status.elapsedText(at: now) }
+
+    private let api: CloudAPIClient?
+    private let installId: String
+    /// 存档。一轮原文、译文都定稿时写进去（见 `recordIfNeeded`）。
+    private let history: HistoryStore?
+    /// 这次会话在存档里的编号、开始时间和语言。第一轮定稿时才在存档里建会话。
+    private var historySession: (id: String, startedAt: Date, kind: HistorySessionRecord.Kind, source: String, target: String)?
+    private var socket: URLSessionWebSocketTask?
+    private var grant: TranslationSessionGrant?
+    private let capture = AudioCapture()
+    private let player = TTSPlayer()
+    private var packetizer = PCMPacketizer()
+    /// 播报期间不往上推音频，避免把自己的播报再翻一遍。
+    private var muted = false
+    private var characters = 0
+    /// 每次 `start()` 领一个号；`teardown()`（停止、失败、结束都会走）把号作废。
+    /// `start()` 每个 await 回来都核对一次：号变了说明用户已经取消或换了一次新的，这次尝试拿到的东西自己收拾掉。
+    private var attempt = 0
+
+    /// 上报给 POST usage 的用量：秒数只算麦克风开着的时间（见 `SessionStatus.activeSeconds`）。
+    private struct Usage {
+        var seconds: Int
+        var characters: Int
+    }
+
+    init(api: CloudAPIClient?, installId: String, history: HistoryStore? = nil) {
+        self.api = api
+        self.installId = installId
+        self.history = history
+        player.onDrained = { [weak self] in self?.muted = false }
+    }
+
+    /// 截图和预览用的假数据。
+    static func preview() -> TranslationController {
+        let controller = TranslationController(api: nil, installId: "preview")
+        controller.lines = [
+            Line(source: "中途会在新加坡停靠一天。", translation: "It will stop in Singapore for a day on the way."),
+            Line(source: "这批货为什么延迟了？", translation: "Why has this shipment been delayed?"),
+            Line(source: "海关最近查得比较严。", translation: "Customs inspections have been stricter recently."),
+            Line(source: "您好，请问这批货什么时候到港？", translation: "Hello, when will this shipment arrive at the port?"),
+            Line(source: "提单和装箱单都要准备好。", translation: "Please prepare the bill of lading and the packing list."),
+        ]
+        controller.phase = .listening
+        return controller
+    }
+
+    /// 面对面对话的截图数据：两边各说了几句，现在对面的人在说。
+    static func conversationPreview() -> TranslationController {
+        let controller = TranslationController(api: nil, installId: "preview")
+        controller.lines = [
+            Line(side: .near, source: "请问洗手间在哪里？", translation: "Where is the restroom, please?", completedAt: Date()),
+            Line(side: .far, source: "It's at the end of the hall, on the left.", translation: "在走廊尽头，左手边。", completedAt: Date()),
+            Line(side: .near, source: "谢谢！附近有便利店吗？", translation: "Thanks! Is there a convenience store nearby?", completedAt: Date()),
+            Line(side: .far, source: "Yes, right across the street.", translation: "有，就在街对面。", completedAt: Date()),
+        ]
+        controller.side = .far
+        controller.phase = .listening
+        return controller
+    }
+
+    /// `kind`：单向播报（`.solo`）只存「录音中」时定稿的句子；面对面（`.faceToFace`）没有胶囊，句句都存（和安卓端一样默认存）。
+    /// `continuesHistory`：面对面换人说话时重新开会话，但存档里仍算同一次对话。
+    func start(source: String, target: String, kind: HistorySessionRecord.Kind = .solo, side: Side = .near,
+               continuesHistory: Bool = false) async {
+        // 连接中（.connecting）也算 isActive，再点一次直接忽略。
+        guard !isActive, let api else { return }
+        attempt += 1
+        let attempt = self.attempt
+        phase = .connecting
+        self.side = side
+        if continuesHistory, let previous = historySession, previous.kind == kind {
+            historySession = (previous.id, previous.startedAt, kind, source, target)
+        } else {
+            historySession = (UUID().uuidString.lowercased(), Date(), kind, source, target)
+        }
+        guard await AudioSessionSetup.requestMicrophone() else {
+            if attempt == self.attempt { phase = .failed("麦克风权限被关闭") }
+            return
+        }
+        guard attempt == self.attempt else { return }
+        do {
+            let grant = try await api.createTranslationSession(installId: installId)
+            guard attempt == self.attempt else {
+                // 等令牌期间用户已经取消：这个会话没人用了，直接 /end，不碰当前状态。
+                endSession(grant)
+                return
+            }
+            self.grant = grant
+            var request = URLRequest(url: api.translationSocketURL)
+            request.timeoutInterval = 15
+            let socket = URLSession.shared.webSocketTask(with: request.url!, protocols: AgentProtocol.subprotocols(token: grant.token))
+            self.socket = socket
+            socket.resume()
+            let start = StartMessage(sessionId: grant.sessionId, sourceLanguage: source, targetLanguage: target,
+                                     userId: grant.userId, installId: grant.installId)
+            try await socket.send(.string(start.jsonString()))
+            guard attempt == self.attempt else {
+                // 发 start 期间取消了：grant 已经由 stop() → finish() 取走并 /end，这里只确保连接关掉。
+                socket.cancel(with: .normalClosure, reason: nil)
+                return
+            }
+            receive()
+        } catch {
+            guard attempt == self.attempt else { return }
+            fail(error)
+        }
+    }
+
+    /// 开始 / 停止存档这段对话。翻译不受影响。存档还没接（历史同步没做），只改标记。
+    func setRecording(_ recording: Bool) {
+        guard phase == .listening else { return }
+        status.setRecording(recording)
+    }
+
+    /// 暂停：停止收音、不再推音频；会话保留，不发 finish、不调 /end。
+    /// 后端会话不支持暂停 / 恢复，所以只在 App 端停麦克风。正在播的译文照常播完。
+    func pause() {
+        guard phase == .listening, status.pause(at: Date()) else { return }
+        capture.stop()
+        if let tail = packetizer.flush() { socket?.send(.data(tail)) { _ in } }
+    }
+
+    /// 继续：在同一个会话上重新开麦克风。
+    func resume() {
+        guard phase == .listening, status.isPaused else { return }
+        do {
+            try capture.start()
+            status.resume(at: Date())
+        } catch {
+            fail(error)
+        }
+    }
+
+    /// 「结束并保存」：这次会话里已经定稿的句子全部存进存档（录音中已经存过的按同一轮覆盖，不会重复），再结束。
+    func endAndSave() {
+        if let start = historySession?.startedAt {
+            for line in lines where line.completedAt.map({ $0 >= start }) == true {
+                recordIfNeeded(line, force: true)
+            }
+        }
+        stop()
+    }
+
+    func stop() {
+        guard isActive else { return }
+        capture.stop()
+        if let tail = packetizer.flush() { socket?.send(.data(tail)) { _ in } }
+        socket?.send(.string(AgentProtocol.finishMessage)) { _ in }
+        finish()
+    }
+
+    // MARK: - 私有
+
+    private func receive() {
+        socket?.receive { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    if self.isActive { self.fail(error) }
+                case .success(.string(let text)):
+                    self.handle(text)
+                    self.receive()
+                case .success(.data(let data)):
+                    self.player.enqueue(data)
+                    self.receive()
+                case .success:
+                    self.receive()
+                }
+            }
+        }
+    }
+
+    private func handle(_ text: String) {
+        let event: AgentEvent
+        do { event = try AgentProtocol.parse(text) } catch { return }
+        switch event {
+        case .ready:
+            beginCapture()
+        case .finished:
+            finish()
+        case .ttsSegment(_, _, let startsPlayback):
+            if startsPlayback { muted = true }
+        case .subtitle(let kind, let text, let segmentId, _):
+            apply(kind: kind, text: text, segmentId: segmentId)
+        case .sessionTerminated(let reason):
+            // 服务端结束了会话（暂停中也可能收到）：照样上报已收音的时长，并 /end 一次。
+            // 用量要在 teardown() 清掉计时和字数之前取。
+            let usage = currentUsage()
+            phase = .failed(reason == .replaced ? "已在另一台设备开始翻译" : "翻译已结束")
+            teardown()
+            releaseSession(reporting: usage)
+        case .error(_, let message):
+            // 例如 INVALID_START：会话已在 Cloud 建好，也要 /end 释放名额。
+            phase = .failed(message)
+            teardown()
+            releaseSession()
+        case .detectedLanguage:
+            break
+        }
+    }
+
+    private func apply(kind: SubtitleKind, text: String, segmentId: Int64?) {
+        // 同一片段的原文和译文合成一行；没有片段号时按「最后一行还没译完」处理。
+        let index = lines.lastIndex { line in
+            if let segmentId, line.segmentId == segmentId { return true }
+            return segmentId == nil && line.translation.isEmpty
+        }
+        if kind.isSource {
+            if let index, lines[index].translation.isEmpty { lines[index].source = text }
+            else { lines.append(Line(side: side, segmentId: segmentId, source: text, translation: "")) }
+        } else if let index {
+            lines[index].translation = text
+            if kind.isFinal {
+                characters += text.count
+                lines[index].completedAt = Date()
+                recordIfNeeded(lines[index])
+            }
+        } else {
+            lines.append(Line(side: side, segmentId: segmentId, source: "", translation: text))
+        }
+    }
+
+    /// 一句译文定稿了：要存就写进存档。同一行再定稿一次（服务端改了译文）按同一轮覆盖。
+    /// `force`：「结束并保存」时不看录音标记。
+    private func recordIfNeeded(_ line: Line, force: Bool = false) {
+        guard let history, let session = historySession, let completedAt = line.completedAt,
+              !line.source.isEmpty, !line.translation.isEmpty else { return }
+        guard force || session.kind == .faceToFace || status.isRecording else { return }
+        let turn = HistoryTurnRecord(id: line.id.uuidString.lowercased(), sourceLanguage: session.source, targetLanguage: session.target,
+                                     sourceText: line.source, translatedText: line.translation, completedAt: completedAt)
+        history.record(turn, sessionId: session.id, kind: session.kind, startedAt: session.startedAt)
+    }
+
+    private func beginCapture() {
+        do {
+            try AudioSessionSetup.activate()
+            capture.onSamples = { [weak self] samples in
+                Task { @MainActor in self?.push(samples) }
+            }
+            try capture.start()
+            status.begin(at: Date())
+            phase = .listening
+        } catch {
+            fail(error)
+        }
+    }
+
+    private func push(_ samples: [Int16]) {
+        guard phase == .listening, !muted, !status.isPaused, let socket else { return }
+        for packet in packetizer.append(samples) {
+            socket.send(.data(packet)) { _ in }
+        }
+    }
+
+    private func finish() {
+        // 用量要在 teardown() 清掉计时和字数之前取。
+        let usage = currentUsage()
+        teardown()
+        phase = .idle
+        releaseSession(reporting: usage)
+    }
+
+    private func currentUsage() -> Usage {
+        Usage(seconds: status.activeSeconds(at: Date()), characters: characters)
+    }
+
+    /// 取走 grant 再结束 Cloud 会话：同一个会话只 /end 一次（正常结束、失败、出错、被服务端结束哪条先到算哪条）。
+    /// 失败时也要调，免得失败的会话占着名额到令牌过期（约 5 分钟）。没建成会话（grant 为 nil）就什么都不做。
+    private func releaseSession(reporting usage: Usage? = nil) {
+        guard let grant else { return }
+        self.grant = nil
+        endSession(grant, reporting: usage)
+    }
+
+    /// 后台先上报用量（给了的话）再 /end。调用方保证同一个 grant 只传进来一次。
+    private func endSession(_ grant: TranslationSessionGrant, reporting usage: Usage? = nil) {
+        guard let api else { return }
+        Task {
+            if let usage {
+                try? await api.recordUsage(sessionId: grant.sessionId, audioSeconds: usage.seconds, characters: usage.characters)
+            }
+            try? await api.endTranslationSession(grant.sessionId)
+        }
+    }
+
+    private func teardown() {
+        // 正在连接的那次 start() 回来后看到号变了，就不会再接着连。
+        attempt += 1
+        capture.stop()
+        player.stop()
+        socket?.cancel(with: .normalClosure, reason: nil)
+        socket = nil
+        packetizer = PCMPacketizer()
+        muted = false
+        status.end()
+        characters = 0
+        AudioSessionSetup.deactivate()
+    }
+
+    private func fail(_ error: Error) {
+        teardown()
+        phase = .failed(AppModel.describe(error))
+        releaseSession()
+    }
+}

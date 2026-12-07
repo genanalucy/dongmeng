@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# 启动模拟器，逐屏打开 App 并截图到 screenshots/。
+set -euo pipefail
+
+UDID=$(cat .sim-udid)
+APP=build/Build/Products/Debug-iphonesimulator/LiveTrans.app
+BUNDLE=com.livetrans.ios
+mkdir -p screenshots
+
+xcrun simctl boot "$UDID" || true
+xcrun simctl bootstatus "$UDID" -b
+xcrun simctl ui "$UDID" appearance dark
+xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+xcrun simctl install "$UDID" "$APP"
+
+# main：单向空闲主屏。main-dial：语言转盘打开（中文环境，目标语言为英语）。
+# main-f2f：面对面空闲（466:32400）。main-f2f-dial：面对面选目标语言（21:15492）。
+# 截图模式的可用语言固定为内置四种（中、英、法、越），不联网；没开通的语言画成 #4A4946。
+# main-dial-disabled / main-f2f-dial-disabled：置灰态，目标语言停在法语，邻居多是灰色。
+# main-capsule-recording / -paused / -translating：空闲主屏右上角的状态胶囊（21:6108 / 21:6237 / 21:5985），计时固定，不开会话。
+# main-key-recording / main-key-dim / main-f2f-key-recording：底栏录音键固定在录音中（20:3959），呼吸光环冻结在 t=0（100%）/ t=1.6（15%）。
+# main-dial / main-f2f-dial 要和 Figma 原稿逐像素对照，原稿里 27 种都是可选的，所以这两屏开 27 种（只在 DEBUG 包里有这个开关）。
+for screen in welcome email main main-dial main-f2f main-f2f-dial main-dial-disabled main-f2f-dial-disabled main-capsule-recording main-capsule-paused main-capsule-translating main-key-recording main-key-dim main-f2f-key-recording; do
+  extra=()
+  case "$screen" in main-dial|main-f2f-dial) extra=(-LTSpeechLanguages all) ;; esac
+  xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+  xcrun simctl launch "$UDID" "$BUNDLE" -LTScreen "$screen" ${extra[@]+"${extra[@]}"} -AppleLanguages "(zh-Hans)" -AppleLocale zh_CN
+  sleep 4
+  xcrun simctl io "$UDID" screenshot --type=png --mask=ignored "screenshots/$screen.png"
+  echo "截图：$screen"
+done
+
+# 设计稿还没出、先照师兄安卓端结构用原生控件顶上的几屏（示例数据，不联网）。
+for screen in account account-security account-settings history f2f-conversation f2f-split; do
+  xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+  xcrun simctl launch "$UDID" "$BUNDLE" -LTScreen "$screen" -AppleLanguages "(zh-Hans)" -AppleLocale zh_CN
+  sleep 4
+  xcrun simctl io "$UDID" screenshot --type=png --mask=ignored "screenshots/$screen.png"
+  echo "截图：$screen"
+done
+
+# 英文界面的面对面：刻度尺用英文名、按英文名排序。
+for screen in main-f2f main-f2f-dial; do
+  xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+  xcrun simctl launch "$UDID" "$BUNDLE" -LTScreen "$screen" -LTSpeechLanguages all -AppleLanguages "(en)" -AppleLocale en_US
+  sleep 4
+  xcrun simctl io "$UDID" screenshot --type=png --mask=ignored "screenshots/$screen-en.png"
+  echo "截图：$screen-en"
+done
+
+# 英文界面的状态胶囊：Recording / Paused / Translating / End & save（英文文案待设计确认）。
+for screen in main-capsule-recording main-capsule-paused main-capsule-translating; do
+  xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+  xcrun simctl launch "$UDID" "$BUNDLE" -LTScreen "$screen" -AppleLanguages "(en)" -AppleLocale en_US
+  sleep 4
+  xcrun simctl io "$UDID" screenshot --type=png --mask=ignored "screenshots/$screen-en.png"
+  echo "截图：$screen-en"
+done
+
+# 不带 -LTScreen，只靠 -skipLogin 进主屏，确认预览访客这条路是通的。
+xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+xcrun simctl launch "$UDID" "$BUNDLE" -skipLogin -AppleLanguages "(zh-Hans)" -AppleLocale zh_CN
+sleep 4
+xcrun simctl io "$UDID" screenshot --type=png --mask=ignored "screenshots/preview-skip.png"
+echo "截图：preview-skip"
+cp screenshots/main.png screenshots/main-idle.png
+cp screenshots/main-dial.png screenshots/dial-open.png

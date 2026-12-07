@@ -1,0 +1,77 @@
+# XcodeGen 工程描述。云端 CI 里运行 `xcodegen generate` 生成 LiveTrans.xcodeproj，
+# 工程文件本身不进仓库，避免手改 pbxproj 冲突。
+name: LiveTrans
+options:
+  bundleIdPrefix: com.livetrans
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  LiveTransCore:
+    path: Packages/LiveTransCore
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  LiveTrans:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - package: LiveTransCore
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: LiveTrans
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans, en]
+        UILaunchScreen: {}
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: 实时翻译需要用麦克风收音，录音只用于翻译
+        # 设计稿字体：Sora（拉丁）、思源黑体 / Noto Sans SC（中文）、Literata（问候语）。
+        # 字重做成独立文件，避免可变字体默认落到 Thin。
+        UIAppFonts:
+          - Sora-Regular.ttf
+          - Sora-SemiBold.ttf
+          - Sora-Bold.ttf
+          - NotoSansSC-Regular.ttf
+          - NotoSansSC-Medium.ttf
+          - NotoSansSC-Bold.ttf
+          - Literata-Regular.ttf
+        # 后端地址。默认是同事 dongmeng 仓库的调试服务器，正式版改成自己的域名。
+        LTAPIBaseURL: $(LT_API_BASE_URL)
+    entitlements:
+      path: App/LiveTrans.entitlements
+      properties:
+        # 通过 Apple 登录。真机签名时需要在开发者后台给这个 App ID 打开同名能力。
+        com.apple.developer.applesignin: [Default]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.livetrans.ios
+        LT_API_BASE_URL: https:/$()/47-129-170-16.sslip.io
+        GENERATE_INFOPLIST_FILE: NO
+      configs:
+        # 只给 Debug（模拟器和 CI）打开预览跳过登录。Release 归档不设这项，正式包里没有这段代码。
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG PREVIEW_BYPASS
+    scheme:
+      testTargets:
+        - LiveTransUITests
+  LiveTransUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: LiveTrans
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.livetrans.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: LiveTrans
