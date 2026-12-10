@@ -230,6 +230,14 @@ class FaceToFaceViewModel @JvmOverloads constructor(
 
     fun microphonePermissionDenied() = fail("未授予麦克风权限。")
 
+    fun newConversation() = synchronized(actionLock) {
+        cancel()
+        coordinator.clearTranscript()
+        completedTransports.clear()
+        terminalTransports.clear()
+        publishState()
+    }
+
     fun clearError() = synchronized(actionLock) {
         coordinator.clearError()
         publishState()

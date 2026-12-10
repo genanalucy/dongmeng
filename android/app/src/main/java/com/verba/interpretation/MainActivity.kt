@@ -152,11 +152,25 @@ import com.verba.interpretation.ui.FaceToFacePhase
 import com.verba.interpretation.ui.FaceToFaceSide
 import com.verba.interpretation.ui.FaceToFaceState
 import com.verba.interpretation.ui.FaceToFaceTurn
+import com.verba.interpretation.ui.FaceToFaceView
 import com.verba.interpretation.ui.FaceToFaceViewModel
 import com.verba.interpretation.ui.MicrophonePermissionAction
 import com.verba.interpretation.ui.MicrophonePermissionPolicy
 import com.verba.interpretation.ui.HistoryViewModel
 import com.verba.interpretation.ui.history.HistoryPage
+import com.verba.interpretation.ui.design.LiveTransTheme
+import com.verba.interpretation.ui.livetrans.LiveAbout
+import com.verba.interpretation.ui.livetrans.LiveAccountHome
+import com.verba.interpretation.ui.livetrans.LiveAccountIdentity
+import com.verba.interpretation.ui.livetrans.LiveArchive
+import com.verba.interpretation.ui.livetrans.LiveEntitlement
+import com.verba.interpretation.ui.livetrans.LivePreferences
+import com.verba.interpretation.ui.livetrans.LivePrivacy
+import com.verba.interpretation.ui.livetrans.LiveRedemption
+import com.verba.interpretation.ui.livetrans.LiveSettings
+import com.verba.interpretation.ui.livetrans.LiveTranslation
+import com.verba.interpretation.ui.livetrans.LiveUsage
+import com.verba.interpretation.ui.livetrans.LiveWelcome
 import com.verba.interpretation.ui.history.LocalHistorySaveFeedback
 import com.verba.interpretation.ui.InterpretationViewModel
 import com.verba.interpretation.ui.ProductDestination
@@ -188,11 +202,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val themeModeStore = ThemeModeStore(applicationContext)
         setContent {
-            val themeModeState = rememberThemeModeState(themeModeStore)
+            val themeModeState = rememberThemeModeState(themeModeStore, if (BuildConfig.DEBUG) ThemeMode.DARK else ThemeMode.SYSTEM)
             val darkTheme = resolveDarkTheme(themeModeState.mode, isSystemInDarkTheme())
-            // 手动切换主题时，系统栏需立即与新主题匹配；跟随系统时与 XML 主题解析结果幂等一致。
             BrandSystemBars(darkTheme)
-            BrandTheme(darkTheme = darkTheme) {
+            val content: @Composable () -> Unit = {
                 InterpretationApp(
                     accountViewModel = accountViewModel,
                     appUpdateViewModel = appUpdateViewModel,
@@ -201,6 +214,7 @@ class MainActivity : ComponentActivity() {
                     onSelectThemeMode = themeModeState::select,
                 )
             }
+            if (BuildConfig.DEBUG) LiveTransTheme(darkTheme, content) else BrandTheme(darkTheme = darkTheme, content = content)
         }
     }
 
@@ -225,7 +239,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun InterpretationApp(
+internal fun InterpretationApp(
     viewModel: InterpretationViewModel = viewModel(),
     accountViewModel: AccountViewModel,
     appUpdateViewModel: AppUpdateViewModel,
@@ -257,11 +271,17 @@ private fun InterpretationApp(
         viewModel.bindAccount(accountState.user?.id)
         historyViewModel.load(accountState.user?.id)
     }
-    var stack by remember(navigationMode) {
-        mutableStateOf(ProductNavigationStack.initial(navigationMode, homeFirst = BuildConfig.DEBUG))
+    val applicationContext = LocalContext.current.applicationContext
+    val livePreferences = if (BuildConfig.DEBUG) remember(applicationContext) { LivePreferences(applicationContext) } else null
+    if (livePreferences != null) {
+        LaunchedEffect(livePreferences.playbackRoute) { viewModel.setRoute(livePreferences.playbackRoute) }
+        LaunchedEffect(Unit) { faceViewModel.setView(FaceToFaceView.FACE_TO_FACE) }
     }
-    LaunchedEffect(navigationMode) {
-        stack = ProductNavigationStack.initial(navigationMode, homeFirst = BuildConfig.DEBUG)
+    var stack by remember(navigationMode) {
+        val initial = ProductNavigationStack.initial(navigationMode, homeFirst = BuildConfig.DEBUG)
+        mutableStateOf(if (BuildConfig.DEBUG && navigationMode == ProductNavigationMode.USER) {
+            initial.selectPrimary(ProductDestination.INTERPRETATION)
+        } else initial)
     }
     val screen = stack.current
     val currentScreen by rememberUpdatedState(screen)
@@ -339,7 +359,8 @@ private fun InterpretationApp(
             screen = screen,
             onStopInterpretation = { soloPermissionPolicy.clear(); viewModel.cancel() },
             onStopFaceToFace = { facePermissionPolicy.clear(); faceViewModel.cancel() },
-        ) { displayedScreen, _ ->
+            sessionScreen = if (BuildConfig.DEBUG && screen == ProductScreen.HISTORY) stack.workbench ?: screen else screen,
+        ) { displayedScreen, active ->
         when (displayedScreen) {
             ProductScreen.TRANSLATE -> TranslationHome(
                 modifier = Modifier.padding(padding),
@@ -352,108 +373,137 @@ private fun InterpretationApp(
                 onFaceToFace = { stack = if (BuildConfig.DEBUG) stack.push(ProductScreen.FACE_TO_FACE_WORKBENCH) else stack.selectPrimary(ProductDestination.FACE_TO_FACE) },
                 onProfile = { stack = stack.push(ProductScreen.ACCOUNT) },
             )
-            ProductScreen.INTERPRETATION_WORKBENCH -> SoloWorkbench(
-                modifier = Modifier.padding(padding),
-                viewModel = viewModel,
-                startWithPermission = startSolo,
-                documentExport = documentExport,
-                accountUserId = accountState.user?.id,
-                onExit = { stack = if (BuildConfig.DEBUG) stack.pop() else stack.selectPrimary(ProductDestination.FACE_TO_FACE) },
-                onViewHistory = { id ->
+            ProductScreen.INTERPRETATION_WORKBENCH, ProductScreen.FACE_TO_FACE_WORKBENCH -> {
+                val faceToFace = displayedScreen == ProductScreen.FACE_TO_FACE_WORKBENCH
+                val openArchive: (String?) -> Unit = { id ->
                     historyTargetSessionId = id
                     stack = stack.push(ProductScreen.HISTORY)
-                },
-            )
-            ProductScreen.FACE_TO_FACE_WORKBENCH -> FaceToFaceWorkbench(
-                modifier = Modifier.padding(padding),
-                faceViewModel = faceViewModel,
-                requestMicrophone = requestFaceMicrophone,
-                documentExport = documentExport,
-                accountUserId = accountState.user?.id,
-                onExit = { stack = stack.pop() },
-                onViewHistory = { id ->
-                    historyTargetSessionId = id
-                    stack = stack.push(ProductScreen.HISTORY)
-                },
-            )
-            ProductScreen.HISTORY -> HistoryPage(
-                Modifier.padding(padding),
-                historyViewModel,
-                historyTargetSessionId,
-                showSyncControls = BuildConfig.DEBUG,
-                autoSync = true,
-            )
-            ProductScreen.PROFILE -> AccountPage(
-                modifier = Modifier.padding(padding),
-                onBack = { },
-                onUsage = { stack = stack.push(ProductScreen.ACCOUNT_ENTITLEMENT) },
-                onHistory = {
+                }
+                if (livePreferences != null) {
+                    val history by historyViewModel.state.collectAsStateWithLifecycle()
+                    LiveTranslation(
+                        faceToFace = faceToFace,
+                        solo = viewModel,
+                        face = faceViewModel,
+                        active = active,
+                        startSolo = startSolo,
+                        requestMicrophone = requestFaceMicrophone,
+                        onModeChange = { selectFace ->
+                            stack = stack.selectPrimary(if (selectFace) ProductDestination.FACE_TO_FACE else ProductDestination.INTERPRETATION)
+                        },
+                        onArchive = openArchive,
+                        onAccount = { stack = stack.push(ProductScreen.ACCOUNT) },
+                        recentSessions = history.sessions.filter { session -> history.pendingDeletes.none { it.session.id == session.id } },
+                        accountId = accountState.user?.id,
+                        documentExport = documentExport,
+                        preferences = livePreferences,
+                        modifier = Modifier.padding(padding),
+                    )
+                } else if (faceToFace) {
+                    FaceToFaceWorkbench(Modifier.padding(padding), { openArchive(it) }, faceViewModel, requestFaceMicrophone,
+                        onExit = { stack = stack.pop() }, accountUserId = accountState.user?.id, documentExport = documentExport)
+                } else {
+                    SoloWorkbench(Modifier.padding(padding), viewModel, startSolo,
+                        onExit = { stack = stack.selectPrimary(ProductDestination.FACE_TO_FACE) }, onViewHistory = { openArchive(it) },
+                        accountUserId = accountState.user?.id, documentExport = documentExport)
+                }
+            }
+            ProductScreen.HISTORY -> {
+                if (BuildConfig.DEBUG) {
+                    val faceState by faceViewModel.state.collectAsStateWithLifecycle()
+                    val sessionLabel = when (stack.workbench) {
+                        ProductScreen.INTERPRETATION_WORKBENCH -> when (interpretationState.phase) {
+                            SessionPhase.RUNNING -> "录音中"
+                            SessionPhase.PAUSED -> "已暂停"
+                            SessionPhase.STARTING, SessionPhase.STOPPING -> "翻译中"
+                            else -> null
+                        }
+                        ProductScreen.FACE_TO_FACE_WORKBENCH -> when {
+                            faceState.captureActive -> "录音中"
+                            faceState.phase == FaceToFacePhase.PAUSED -> "已暂停"
+                            faceState.phase in setOf(FaceToFacePhase.PROCESSING, FaceToFacePhase.LISTENING, FaceToFacePhase.STOPPING) -> "翻译中"
+                            else -> null
+                        }
+                        else -> null
+                    }
+                    LiveArchive(historyViewModel, historyTargetSessionId, { stack = stack.pop() }, sessionLabel, Modifier.padding(padding))
+                } else HistoryPage(Modifier.padding(padding), historyViewModel, historyTargetSessionId, autoSync = true)
+            }
+            ProductScreen.PROFILE, ProductScreen.ACCOUNT -> {
+                val openHistory = {
                     historyTargetSessionId = null
                     stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.HISTORY))
-                },
-                onSettings = { stack = stack.push(ProductScreen.ACCOUNT_SETTINGS) },
-                onServiceSettings = { stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.SERVICE_SETTINGS)) },
-                onSecurity = { stack = stack.push(ProductScreen.ACCOUNT_SECURITY) },
-                onAbout = { stack = stack.push(ProductScreen.ACCOUNT_ABOUT) },
-                onRedeemNavigate = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) },
-                onRetry = { accountViewModel.loadEntitlementDetails() },
-                accountViewModel = accountViewModel,
-                showServiceSettings = EndpointSettingsAccessPolicy.endpointEditingEnabled(BuildConfig.DEBUG),
-                showBack = false,
-                onBeforeAccountExit = { documentExport?.invalidateAccount?.invoke() },
-            )
-            ProductScreen.ACCOUNT -> AccountPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                onUsage = { stack = stack.push(ProductScreen.ACCOUNT_ENTITLEMENT) },
-                onHistory = {
-                    historyTargetSessionId = null
-                    stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.HISTORY))
-                },
-                onSettings = { stack = stack.push(ProductScreen.ACCOUNT_SETTINGS) },
-                onServiceSettings = { stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.SERVICE_SETTINGS)) },
-                onSecurity = { stack = stack.push(ProductScreen.ACCOUNT_SECURITY) },
-                onAbout = { stack = stack.push(ProductScreen.ACCOUNT_ABOUT) },
-                onRedeemNavigate = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) },
-                onRetry = { accountViewModel.loadEntitlementDetails() },
-                accountViewModel = accountViewModel,
-                showServiceSettings = EndpointSettingsAccessPolicy.endpointEditingEnabled(BuildConfig.DEBUG),
-                showBack = true,
-                onBeforeAccountExit = { documentExport?.invalidateAccount?.invoke() },
-            )
-            ProductScreen.ACCOUNT_ENTITLEMENT -> AccountEntitlementPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                onRedeemNavigate = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) },
-                accountViewModel = accountViewModel,
-            )
-            ProductScreen.ACCOUNT_REDEMPTION -> AccountRedemptionPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                accountViewModel = accountViewModel,
-            )
-            ProductScreen.ACCOUNT_SECURITY -> AccountSecurityPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                accountViewModel = accountViewModel,
-                onBeforeAccountExit = { documentExport?.invalidateAccount?.invoke() },
-            )
-            ProductScreen.ACCOUNT_USAGE -> AccountUsagePage(Modifier.padding(padding), { stack = stack.pop() }, accountViewModel)
-            ProductScreen.ACCOUNT_SETTINGS -> AccountSettingsPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                accountViewModel = accountViewModel,
-                onServiceSettings = { stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.SERVICE_SETTINGS)) },
-                themeMode = themeMode,
-                onSelectThemeMode = onSelectThemeMode,
-                onBeforeAccountExit = { documentExport?.invalidateAccount?.invoke() },
-            )
-            ProductScreen.ACCOUNT_ABOUT -> AppAboutPage(
-                modifier = Modifier.padding(padding),
-                onBack = { stack = stack.pop() },
-                updateViewModel = appUpdateViewModel,
-                onInstallUpdate = onInstallUpdate,
-            )
+                }
+                val openService = { stack = stack.push(ProductNavigationPolicy.accountSecondaryScreen(AccountSecondaryDestination.SERVICE_SETTINGS)) }
+                if (BuildConfig.DEBUG && !accountState.signedIn) {
+                    LiveWelcome(accountViewModel, { stack = stack.push(ProductScreen.ACCOUNT_ABOUT) }, Modifier.padding(padding))
+                } else if (BuildConfig.DEBUG) {
+                    LiveAccountHome(
+                        viewModel = accountViewModel,
+                        onBack = { stack = stack.pop() },
+                        onIdentity = { stack = stack.push(ProductScreen.ACCOUNT_IDENTITY) },
+                        onEntitlement = { stack = stack.push(ProductScreen.ACCOUNT_ENTITLEMENT) },
+                        onUsage = { stack = stack.push(ProductScreen.ACCOUNT_USAGE) },
+                        onRedeem = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) },
+                        onHistory = openHistory,
+                        onPreferences = { stack = stack.push(ProductScreen.ACCOUNT_SETTINGS) },
+                        onSecurity = { stack = stack.push(ProductScreen.ACCOUNT_SECURITY) },
+                        onAbout = { stack = stack.push(ProductScreen.ACCOUNT_ABOUT) },
+                        onServiceSettings = openService,
+                        modifier = Modifier.padding(padding),
+                    )
+                } else AccountPage(
+                    modifier = Modifier.padding(padding),
+                    onBack = { stack = stack.pop() },
+                    onUsage = { stack = stack.push(ProductScreen.ACCOUNT_ENTITLEMENT) },
+                    onHistory = openHistory,
+                    onSettings = { stack = stack.push(ProductScreen.ACCOUNT_SETTINGS) },
+                    onServiceSettings = openService,
+                    onSecurity = { stack = stack.push(ProductScreen.ACCOUNT_SECURITY) },
+                    onAbout = { stack = stack.push(ProductScreen.ACCOUNT_ABOUT) },
+                    onRedeemNavigate = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) },
+                    onRetry = { accountViewModel.loadEntitlementDetails() },
+                    accountViewModel = accountViewModel,
+                    showServiceSettings = false,
+                    showBack = displayedScreen == ProductScreen.ACCOUNT,
+                )
+            }
+            ProductScreen.ACCOUNT_IDENTITY -> LiveAccountIdentity(accountViewModel, { stack = stack.pop() }, Modifier.padding(padding))
+            ProductScreen.ACCOUNT_ENTITLEMENT -> {
+                val redeem = { stack = stack.push(ProductScreen.ACCOUNT_REDEMPTION) }
+                if (BuildConfig.DEBUG) LiveEntitlement(accountViewModel, { stack = stack.pop() }, redeem,
+                    { stack = stack.push(ProductScreen.ACCOUNT_USAGE) }, Modifier.padding(padding))
+                else AccountEntitlementPage(Modifier.padding(padding), { stack = stack.pop() }, redeem, accountViewModel)
+            }
+            ProductScreen.ACCOUNT_REDEMPTION -> {
+                if (BuildConfig.DEBUG) LiveRedemption(accountViewModel, { stack = stack.pop() }, Modifier.padding(padding))
+                else AccountRedemptionPage(Modifier.padding(padding), { stack = stack.pop() }, accountViewModel)
+            }
+            ProductScreen.ACCOUNT_SECURITY -> {
+                if (BuildConfig.DEBUG) LivePrivacy(accountViewModel, historyViewModel, { stack = stack.pop() },
+                    onBeforeExit = { documentExport?.invalidateAccount?.invoke() }, modifier = Modifier.padding(padding))
+                else AccountSecurityPage(Modifier.padding(padding), { stack = stack.pop() }, accountViewModel)
+            }
+            ProductScreen.ACCOUNT_USAGE -> {
+                if (BuildConfig.DEBUG) LiveUsage(accountViewModel, { stack = stack.pop() }, Modifier.padding(padding))
+                else AccountUsagePage(Modifier.padding(padding), { stack = stack.pop() }, accountViewModel)
+            }
+            ProductScreen.ACCOUNT_SETTINGS -> {
+                if (livePreferences != null) LiveSettings(livePreferences, historyViewModel, themeMode, onSelectThemeMode,
+                    { stack = stack.pop() }, Modifier.padding(padding))
+                else AccountSettingsPage(
+                    modifier = Modifier.padding(padding),
+                    onBack = { stack = stack.pop() },
+                    onServiceSettings = { stack = stack.push(ProductScreen.ENDPOINT_SETTINGS) },
+                    accountViewModel = accountViewModel,
+                    themeMode = themeMode,
+                    onSelectThemeMode = onSelectThemeMode,
+                )
+            }
+            ProductScreen.ACCOUNT_ABOUT -> {
+                if (BuildConfig.DEBUG) LiveAbout(appUpdateViewModel, { stack = stack.pop() }, onInstallUpdate, Modifier.padding(padding))
+                else AppAboutPage(Modifier.padding(padding), { stack = stack.pop() }, appUpdateViewModel, onInstallUpdate)
+            }
             ProductScreen.ADMIN_TEST -> AdminTestPage(
                 modifier = Modifier.padding(padding),
                 accountState = accountState,

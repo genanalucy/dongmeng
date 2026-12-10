@@ -26,10 +26,11 @@ internal fun ProductScreenContent(
     screen: ProductScreen,
     onStopInterpretation: () -> Unit,
     onStopFaceToFace: () -> Unit,
+    sessionScreen: ProductScreen = screen,
     content: @Composable (ProductScreen, Boolean) -> Unit,
 ) {
-    WorkbenchSessionEffect(screen == ProductScreen.INTERPRETATION_WORKBENCH, onStopInterpretation)
-    WorkbenchSessionEffect(screen == ProductScreen.FACE_TO_FACE_WORKBENCH, onStopFaceToFace)
+    WorkbenchSessionEffect(sessionScreen == ProductScreen.INTERPRETATION_WORKBENCH, onStopInterpretation)
+    WorkbenchSessionEffect(sessionScreen == ProductScreen.FACE_TO_FACE_WORKBENCH, onStopFaceToFace)
     val transitionsEnabled = motionEnabled()
     AnimatedContent(
         targetState = screen,

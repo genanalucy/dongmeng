@@ -41,6 +41,23 @@ class ProductScreenContentTest {
         compose.onNodeWithText(ProductScreen.FACE_TO_FACE_WORKBENCH.name).assertExists()
     }
 
+    @Test fun archiveKeepsItsUnderlyingWorkbenchSessionUntilModeChanges() {
+        var stack by mutableStateOf(ProductNavigationStack.initial(ProductNavigationMode.USER)
+            .selectPrimary(ProductDestination.INTERPRETATION))
+        var stops = 0
+        compose.setContent {
+            ProductScreenContent(stack.current, { stops++ }, {}, sessionScreen = stack.workbench ?: stack.current) { screen, _ ->
+                Text(screen.name)
+            }
+        }
+        compose.runOnIdle { stack = stack.push(ProductScreen.HISTORY) }
+        compose.onNodeWithText(ProductScreen.HISTORY.name).assertExists()
+        compose.runOnIdle { assertEquals(0, stops); stack = stack.pop() }
+        compose.runOnIdle { assertEquals(0, stops); stack = stack.selectPrimary(ProductDestination.FACE_TO_FACE) }
+        compose.onNodeWithText(ProductScreen.FACE_TO_FACE_WORKBENCH.name).assertExists()
+        compose.runOnIdle { assertEquals(1, stops) }
+    }
+
     @Test fun backgroundStopsSessionAndInactiveDestinationRemovesLifecycleObserver() {
         lateinit var registry: LifecycleRegistry
         val owner = object : LifecycleOwner {

@@ -20,7 +20,8 @@ class ThemeModeStore internal constructor(private val preferences: SharedPrefere
         context.applicationContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
     )
 
-    fun load(): ThemeMode = ThemeMode.fromStored(preferences.getString(MODE_KEY, null))
+    fun load(default: ThemeMode = ThemeMode.SYSTEM): ThemeMode =
+        preferences.getString(MODE_KEY, null)?.let(ThemeMode::fromStored) ?: default
 
     fun save(mode: ThemeMode) {
         preferences.edit().putString(MODE_KEY, mode.storedValue).apply()
@@ -55,5 +56,5 @@ class ThemeModeState(
 
 /** Loads the persisted mode once per store and keeps the selection observable. */
 @Composable
-fun rememberThemeModeState(store: ThemeModeStore): ThemeModeState =
-    remember(store) { ThemeModeState(initialMode = store.load(), onCommit = store::save) }
+fun rememberThemeModeState(store: ThemeModeStore, default: ThemeMode = ThemeMode.SYSTEM): ThemeModeState =
+    remember(store, default) { ThemeModeState(initialMode = store.load(default), onCommit = store::save) }

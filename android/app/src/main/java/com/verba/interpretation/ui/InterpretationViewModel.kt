@@ -121,6 +121,11 @@ class InterpretationViewModel @JvmOverloads constructor(
         becomeIdleIfDrained()
     }
 
+    fun newConversation() = synchronized(actionLock) {
+        cancel()
+        mutableState.update { it.copy(turns = emptyList()) }
+    }
+
     fun clearError() {
         cancel()
     }

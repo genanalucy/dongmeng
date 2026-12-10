@@ -86,7 +86,7 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
-        variant.outputs.forEach { output -> output.versionCode.set(30) }
+        variant.outputs.forEach { output -> output.versionCode.set(31) }
     }
 }
 

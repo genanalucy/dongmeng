@@ -28,6 +28,7 @@ enum class ProductScreen {
     ACCOUNT_SECURITY,
     ACCOUNT_USAGE,
     ACCOUNT_SETTINGS,
+    ACCOUNT_IDENTITY,
     ACCOUNT_ABOUT,
     ADMIN_TEST,
 }
@@ -43,6 +44,10 @@ class ProductNavigationStack private constructor(
 ) {
     val current: ProductScreen
         get() = screens.last()
+
+    /** Lets archive overlays return to the conversation without ending its recording session. */
+    val workbench: ProductScreen?
+        get() = screens.lastOrNull { it == ProductScreen.INTERPRETATION_WORKBENCH || it == ProductScreen.FACE_TO_FACE_WORKBENCH }
 
     val canPop: Boolean
         get() = screens.size > 1
@@ -104,6 +109,7 @@ object ProductNavigationPolicy {
         ProductScreen.ACCOUNT_SECURITY,
         ProductScreen.ACCOUNT_USAGE,
         ProductScreen.ACCOUNT_SETTINGS,
+        ProductScreen.ACCOUNT_IDENTITY,
         ProductScreen.ACCOUNT_ABOUT,
         -> ProductDestination.PROFILE
         ProductScreen.ADMIN_TEST -> ProductDestination.ADMIN_TEST
