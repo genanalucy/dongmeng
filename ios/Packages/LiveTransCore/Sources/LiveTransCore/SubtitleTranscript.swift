@@ -1,0 +1,101 @@
+import Foundation
+
+/// Live subtitle snapshots and completed lines for one conversation.
+public struct SubtitleTranscript: Sendable {
+    public enum Side: Equatable, Sendable {
+        case near, far
+    }
+
+    public struct Line: Identifiable, Equatable, Sendable {
+        public let id = UUID()
+        public let side: Side
+        public let segmentId: Int64?
+        public fileprivate(set) var source: String
+        public fileprivate(set) var translation: String
+        public fileprivate(set) var isSourceFinal: Bool
+        /// Time the translation was finalized, if it has finished.
+        public fileprivate(set) var completedAt: Date?
+
+        public init(side: Side = .near, segmentId: Int64? = nil, source: String = "", translation: String = "",
+                    completedAt: Date? = nil) {
+            self.side = side
+            self.segmentId = segmentId
+            self.source = source
+            self.translation = translation
+            self.isSourceFinal = completedAt != nil
+            self.completedAt = completedAt
+        }
+    }
+
+    public struct Update: Sendable {
+        public let line: Line
+        public let characterDelta: Int
+    }
+
+    public private(set) var lines: [Line]
+    private var numberedLines: [Int64: Int] = [:]
+    private var sourceIndex: Int
+    private var translationIndex: Int
+
+    public init(lines: [Line] = []) {
+        self.lines = lines
+        sourceIndex = lines.count
+        translationIndex = lines.count
+    }
+
+    /// A new socket can reuse segment numbers, including when the speaker switches.
+    public mutating func beginSession() {
+        numberedLines.removeAll()
+        sourceIndex = lines.count
+        translationIndex = lines.count
+    }
+
+    @discardableResult
+    public mutating func apply(kind: SubtitleKind, text: String, segmentId: Int64?, side: Side,
+                               at now: Date = Date()) -> Update? {
+        let index: Int?
+        if let segmentId {
+            index = numberedLines[segmentId]
+        } else {
+            index = unnumberedLine(isSource: kind.isSource)
+        }
+
+        let previous = index.map { lines[$0] } ?? Line(side: side, segmentId: segmentId)
+        var line = previous
+        var characterDelta = 0
+        if kind.isSource {
+            guard kind.isFinal || !line.isSourceFinal else { return nil }
+            line.source = text
+            line.isSourceFinal = kind.isFinal
+        } else {
+            guard kind.isFinal || line.completedAt == nil else { return nil }
+            if kind.isFinal {
+                characterDelta = text.count - (line.completedAt == nil ? 0 : line.translation.count)
+                line.completedAt = line.completedAt ?? now
+            }
+            line.translation = text
+        }
+        guard line != previous else { return nil }
+
+        if let index {
+            lines[index] = line
+        } else {
+            if let segmentId { numberedLines[segmentId] = lines.count }
+            lines.append(line)
+        }
+        return Update(line: line, characterDelta: characterDelta)
+    }
+
+    /// Unnumbered subtitles are ordered within each stream. Either stream can finish first.
+    private mutating func unnumberedLine(isSource: Bool) -> Int? {
+        var index = isSource ? sourceIndex : translationIndex
+        while index < lines.count {
+            let line = lines[index]
+            let isFinal = isSource ? line.isSourceFinal : line.completedAt != nil
+            if line.segmentId == nil && !isFinal { break }
+            index += 1
+        }
+        if isSource { sourceIndex = index } else { translationIndex = index }
+        return index < lines.count ? index : nil
+    }
+}

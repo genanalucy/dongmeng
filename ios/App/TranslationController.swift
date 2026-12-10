@@ -11,25 +11,15 @@ final class TranslationController: ObservableObject {
         case failed(String)
     }
 
-    /// 面对面里谁在说：`near` 是拿手机的人（说源语言），`far` 是对面的人（说目标语言）。单向播报一律 `near`。
-    enum Side: Equatable {
-        case near, far
-    }
-
-    struct Line: Identifiable, Equatable {
-        let id = UUID()
-        var side: Side = .near
-        var segmentId: Int64?
-        var source: String
-        var translation: String
-        /// 译文定稿的时间。还没定稿是 nil。
-        var completedAt: Date?
-    }
+    /// `near` 是拿手机的人，`far` 是对面的人。单向播报用 `near`。
+    typealias Side = SubtitleTranscript.Side
+    typealias Line = SubtitleTranscript.Line
 
     @Published private(set) var phase: Phase = .idle
     /// 这次会话是谁在说（面对面切换说话方时会变）。
     @Published private(set) var side: Side = .near
-    @Published private(set) var lines: [Line] = []
+    @Published private var transcript = SubtitleTranscript()
+    var lines: [Line] { transcript.lines }
     /// 顶栏状态胶囊：录音（存档）标记、暂停、会话总时长。见 `SessionStatus`。
     @Published private(set) var status = SessionStatus()
 
@@ -77,13 +67,13 @@ final class TranslationController: ObservableObject {
     /// 截图和预览用的假数据。
     static func preview() -> TranslationController {
         let controller = TranslationController(api: nil, installId: "preview")
-        controller.lines = [
+        controller.transcript = SubtitleTranscript(lines: [
             Line(source: "中途会在新加坡停靠一天。", translation: "It will stop in Singapore for a day on the way."),
             Line(source: "这批货为什么延迟了？", translation: "Why has this shipment been delayed?"),
             Line(source: "海关最近查得比较严。", translation: "Customs inspections have been stricter recently."),
             Line(source: "您好，请问这批货什么时候到港？", translation: "Hello, when will this shipment arrive at the port?"),
             Line(source: "提单和装箱单都要准备好。", translation: "Please prepare the bill of lading and the packing list."),
-        ]
+        ])
         controller.phase = .listening
         return controller
     }
@@ -91,12 +81,12 @@ final class TranslationController: ObservableObject {
     /// 面对面对话的截图数据：两边各说了几句，现在对面的人在说。
     static func conversationPreview() -> TranslationController {
         let controller = TranslationController(api: nil, installId: "preview")
-        controller.lines = [
+        controller.transcript = SubtitleTranscript(lines: [
             Line(side: .near, source: "请问洗手间在哪里？", translation: "Where is the restroom, please?", completedAt: Date()),
             Line(side: .far, source: "It's at the end of the hall, on the left.", translation: "在走廊尽头，左手边。", completedAt: Date()),
             Line(side: .near, source: "谢谢！附近有便利店吗？", translation: "Thanks! Is there a convenience store nearby?", completedAt: Date()),
             Line(side: .far, source: "Yes, right across the street.", translation: "有，就在街对面。", completedAt: Date()),
-        ]
+        ])
         controller.side = .far
         controller.phase = .listening
         return controller
@@ -112,6 +102,7 @@ final class TranslationController: ObservableObject {
         let attempt = self.attempt
         phase = .connecting
         self.side = side
+        transcript.beginSession()
         if continuesHistory, let previous = historySession, previous.kind == kind {
             historySession = (previous.id, previous.startedAt, kind, source, target)
         } else {
@@ -195,9 +186,11 @@ final class TranslationController: ObservableObject {
     // MARK: - 私有
 
     private func receive() {
-        socket?.receive { [weak self] result in
+        guard let socket else { return }
+        let attempt = self.attempt
+        socket.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.attempt == attempt else { return }
                 switch result {
                 case .failure(let error):
                     if self.isActive { self.fail(error) }
@@ -225,7 +218,10 @@ final class TranslationController: ObservableObject {
         case .ttsSegment(_, _, let startsPlayback):
             if startsPlayback { muted = true }
         case .subtitle(let kind, let text, let segmentId, _):
-            apply(kind: kind, text: text, segmentId: segmentId)
+            if let update = transcript.apply(kind: kind, text: text, segmentId: segmentId, side: side) {
+                characters += update.characterDelta
+                recordIfNeeded(update.line)
+            }
         case .sessionTerminated(let reason):
             // 服务端结束了会话（暂停中也可能收到）：照样上报已收音的时长，并 /end 一次。
             // 用量要在 teardown() 清掉计时和字数之前取。
@@ -243,31 +239,10 @@ final class TranslationController: ObservableObject {
         }
     }
 
-    private func apply(kind: SubtitleKind, text: String, segmentId: Int64?) {
-        // 同一片段的原文和译文合成一行；没有片段号时按「最后一行还没译完」处理。
-        let index = lines.lastIndex { line in
-            if let segmentId, line.segmentId == segmentId { return true }
-            return segmentId == nil && line.translation.isEmpty
-        }
-        if kind.isSource {
-            if let index, lines[index].translation.isEmpty { lines[index].source = text }
-            else { lines.append(Line(side: side, segmentId: segmentId, source: text, translation: "")) }
-        } else if let index {
-            lines[index].translation = text
-            if kind.isFinal {
-                characters += text.count
-                lines[index].completedAt = Date()
-                recordIfNeeded(lines[index])
-            }
-        } else {
-            lines.append(Line(side: side, segmentId: segmentId, source: "", translation: text))
-        }
-    }
-
-    /// 一句译文定稿了：要存就写进存档。同一行再定稿一次（服务端改了译文）按同一轮覆盖。
+    /// 原文和译文都定稿后写进存档。服务端修订有片段号的行时覆盖同一条记录。
     /// `force`：「结束并保存」时不看录音标记。
     private func recordIfNeeded(_ line: Line, force: Bool = false) {
-        guard let history, let session = historySession, let completedAt = line.completedAt,
+        guard let history, let session = historySession, line.isSourceFinal, let completedAt = line.completedAt,
               !line.source.isEmpty, !line.translation.isEmpty else { return }
         guard force || session.kind == .faceToFace || status.isRecording else { return }
         let turn = HistoryTurnRecord(id: line.id.uuidString.lowercased(), sourceLanguage: session.source, targetLanguage: session.target,

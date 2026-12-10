@@ -86,8 +86,13 @@ struct FaceToFaceConversationView: View {
                     }
                     .padding()
                 }
-                .onChange(of: translator.lines.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(translator.lines.last?.id, anchor: .bottom) }
+                .onChange(of: translator.lines.last) { previous, latest in
+                    guard let latest else { return }
+                    if previous?.id == latest.id {
+                        proxy.scrollTo(latest.id, anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(latest.id, anchor: .bottom) }
+                    }
                 }
             }
             Divider()
@@ -133,8 +138,8 @@ struct FaceToFaceConversationView: View {
                     }
                     .padding()
                 }
-                .onChange(of: translator.lines.count) { _, _ in
-                    proxy.scrollTo(translator.lines.last?.id, anchor: .bottom)
+                .onChange(of: translator.lines.last) { _, latest in
+                    if let latest { proxy.scrollTo(latest.id, anchor: .bottom) }
                 }
             }
             micButton(side)
