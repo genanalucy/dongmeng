@@ -21,6 +21,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test the iOS Swift package
+        working-directory: ios
+        run: xcrun swift test --package-path Packages/LiveTransCore
+
       - name: Generate the Xcode project
         working-directory: ios
         shell: bash

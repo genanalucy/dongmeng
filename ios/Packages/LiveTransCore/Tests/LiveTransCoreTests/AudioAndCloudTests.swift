@@ -26,6 +26,29 @@ final class EndpointTests: XCTestCase {
         XCTAssertEqual(Endpoints.translationSocketURL(for: URL(string: "https://example.com")!).absoluteString, "wss://example.com/ws/translate")
         XCTAssertEqual(Endpoints.translationSocketURL(for: URL(string: "http://10.0.0.2:8080/x?y=1")!).absoluteString, "ws://10.0.0.2:8080/ws/translate")
     }
+
+    func testSocketRequestIncludesOriginAndSessionSubprotocols() {
+        let base = URL(string: "https://api.example.com:443/api?trace=1")!
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore())
+        let request = client.translationSocketRequest(token: "test-token")
+
+        XCTAssertEqual(request.url?.absoluteString, "wss://api.example.com:443/ws/translate")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://api.example.com")
+        XCTAssertEqual(
+            request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"),
+            "translation.v1, translation.jwt.test-token"
+        )
+        XCTAssertEqual(request.timeoutInterval, 15)
+    }
+
+    func testSocketOriginKeepsNonDefaultPort() {
+        let base = URL(string: "http://10.0.0.2:8080/api")!
+        let client = CloudAPIClient(baseURL: base, tokens: InMemoryTokenStore())
+        let request = client.translationSocketRequest(token: "test-token")
+
+        XCTAssertEqual(request.url?.absoluteString, "ws://10.0.0.2:8080/ws/translate")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "http://10.0.0.2:8080")
+    }
 }
 
 private final class FakeTransport: HTTPTransport, @unchecked Sendable {

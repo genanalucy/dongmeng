@@ -132,6 +132,26 @@ public actor CloudAPIClient {
     /// 翻译服务的 WebSocket 地址：同一主机的 `/ws/translate`。
     public nonisolated var translationSocketURL: URL { Endpoints.translationSocketURL(for: baseURL) }
 
+    /// Agent 在校验会话令牌之前，先检查 Cloud API 的 HTTP(S) Origin。
+    public nonisolated func translationSocketRequest(token: String) -> URLRequest {
+        var origin = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        origin?.user = nil
+        origin?.password = nil
+        origin?.path = ""
+        origin?.query = nil
+        origin?.fragment = nil
+        if (origin?.scheme == "https" && origin?.port == 443) ||
+            (origin?.scheme == "http" && origin?.port == 80) {
+            origin?.port = nil
+        }
+
+        var request = URLRequest(url: translationSocketURL, timeoutInterval: 15)
+        request.setValue(origin?.string, forHTTPHeaderField: "Origin")
+        request.setValue(AgentProtocol.subprotocols(token: token).joined(separator: ", "),
+                         forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        return request
+    }
+
     public var isLoggedIn: Bool { tokens.read() != nil }
 
     // 账户

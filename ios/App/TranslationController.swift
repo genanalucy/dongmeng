@@ -130,9 +130,8 @@ final class TranslationController: ObservableObject {
                 return
             }
             self.grant = grant
-            var request = URLRequest(url: api.translationSocketURL)
-            request.timeoutInterval = 15
-            let socket = URLSession.shared.webSocketTask(with: request.url!, protocols: AgentProtocol.subprotocols(token: grant.token))
+            let request = api.translationSocketRequest(token: grant.token)
+            let socket = URLSession.shared.webSocketTask(with: request)
             self.socket = socket
             socket.resume()
             let start = StartMessage(sessionId: grant.sessionId, sourceLanguage: source, targetLanguage: target,
