@@ -329,7 +329,7 @@ func (c e2eCloud) createGrant(t *testing.T) e2eGrant {
 	t.Helper()
 	status, register := c.json(t, http.MethodPost, "/api/v1/auth/register", nil, map[string]string{"email": c.email, "password": c.pass})
 	if status != http.StatusCreated || register == nil {
-		t.Fatal("create Cloud E2E user")
+		t.Fatalf("create Cloud E2E user: %d %v", status, register)
 	}
 	userID := registeredE2EUserID(t, register)
 	t.Cleanup(func() {

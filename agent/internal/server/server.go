@@ -20,6 +20,7 @@ import (
 	"translator-agent/internal/ast"
 	"translator-agent/internal/cloudauth"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
 
 const (
@@ -64,12 +65,9 @@ var DefaultOrigins = map[string]struct{}{
 	"http://localhost:5173": {},
 }
 
-var supportedLanguages = map[string]struct{}{
-	"zh": {},
-	"en": {},
-	"fr": {},
-	"vi": {},
-}
+// Supported start languages come from speechlang (env LIVETRANS_SPEECH_LANGUAGES,
+// default zh, en, fr, vi), the same source the Cloud API publishes at
+// GET /api/v1/languages.
 
 // CloudAuthorizer is the Cloud-authorization surface the server depends on;
 // *cloudauth.Client satisfies it.
@@ -95,6 +93,9 @@ type Options struct {
 	SessionVerifier *sessionauth.Verifier
 	CloudAuthorizer CloudAuthorizer
 	Governance      GovernanceTimings
+	// SupportedLanguages is the start whitelist. The zero value means
+	// speechlang.Default() (zh, en, fr, vi).
+	SupportedLanguages speechlang.List
 }
 
 type Server struct {
@@ -105,6 +106,7 @@ type Server struct {
 	cloudAuthorizer CloudAuthorizer
 	governance      GovernanceTimings
 	registry        *connectionRegistry
+	languages       speechlang.List
 }
 
 func New(opts Options) *Server {
@@ -120,10 +122,15 @@ func New(opts Options) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	languages := opts.SupportedLanguages
+	if languages.IsZero() {
+		languages = speechlang.Default()
+	}
 	return &Server{
 		astClient: client, origins: origins, logger: logger,
 		sessionVerifier: opts.SessionVerifier, cloudAuthorizer: opts.CloudAuthorizer,
 		governance: normalizeGovernance(opts.Governance), registry: newConnectionRegistry(),
+		languages: languages,
 	}
 }
 
@@ -385,7 +392,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		return emitMessage(outgoingMessage{event: &event})
 	}
 
-	start, err := readStart(ctx, conn, s.sessionVerifier != nil)
+	start, err := readStart(ctx, conn, s.sessionVerifier != nil, s.languages)
 	if err != nil {
 		s.logError("", "", "start_rejected", errorCode(err), "")
 		emit(browserEvent{Type: "error", Code: errorCode(err), Message: "invalid start request"})
@@ -605,7 +612,7 @@ func (s *eventSink) activate() {
 	s.pending = nil
 }
 
-func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool) (connectionStart, error) {
+func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool, languages speechlang.List) (connectionStart, error) {
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	messageType, payload, err := conn.Read(readCtx)
@@ -615,10 +622,10 @@ func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool) (co
 	if messageType != websocket.MessageText {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
-	return parseStart(payload, authRequired)
+	return parseStart(payload, authRequired, languages)
 }
 
-func parseStart(payload []byte, authRequired bool) (connectionStart, error) {
+func parseStart(payload []byte, authRequired bool, languages speechlang.List) (connectionStart, error) {
 	var message startMessage
 	decoder := json.NewDecoder(strings.NewReader(string(payload)))
 	decoder.DisallowUnknownFields()
@@ -629,7 +636,7 @@ func parseStart(payload []byte, authRequired bool) (connectionStart, error) {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
 	if message.Type != "start" || !validUUID(message.SessionID) || message.Mode != "s2s" ||
-		!isSupportedLanguage(message.SourceLanguage) || !isSupportedLanguage(message.TargetLanguage) ||
+		!languages.Contains(message.SourceLanguage) || !languages.Contains(message.TargetLanguage) ||
 		message.SourceLanguage == message.TargetLanguage || message.TargetAudioFormat != "pcm" || message.TargetAudioRate != 16000 ||
 		len(message.CandidateLanguages) != 0 || message.Voice != "" ||
 		(authRequired && (strings.TrimSpace(message.UserID) == "" || strings.TrimSpace(message.InstallID) == "")) ||
@@ -668,11 +675,6 @@ func sessionTokenFromRequest(r *http.Request) (string, bool) {
 		}
 	}
 	return token, hasApplicationProtocol && token != ""
-}
-
-func isSupportedLanguage(language string) bool {
-	_, ok := supportedLanguages[language]
-	return ok
 }
 
 func validateFinish(payload []byte) error {
@@ -727,5 +729,13 @@ func (s *Server) logASTEvent(session, direction string, event ast.Event) {
 	if event.Type == "error" && event.UpstreamStatus != 0 {
 		attrs = append(attrs, "upstream_status", event.UpstreamStatus)
 	}
-	s.logger.Info("agent event", attrs...)
+	// Audio chunks and partial transcripts arrive many times a second per
+	// session; logging them at Info dominated log volume and cost. Errors and
+	// sentence-level events stay at Info.
+	switch event.Type {
+	case "tts_audio", "source_partial", "translation_partial":
+		s.logger.Debug("agent event", attrs...)
+	default:
+		s.logger.Info("agent event", attrs...)
+	}
 }

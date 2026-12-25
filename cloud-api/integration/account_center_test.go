@@ -4,17 +4,28 @@ package integration_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
-	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/domain"
 	"github.com/dngmeng/cloud-api/internal/migrate"
 	"github.com/dngmeng/cloud-api/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/argon2"
 )
+
+// legacyPasswordHash encodes password with the production Argon2id parameters
+// but without the current length policy, like rows written before it existed.
+func legacyPasswordHash(password string) string {
+	salt := []byte("legacy-fixture-salt")
+	key := argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", 64*1024, 3, 2,
+		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
+}
 
 // This test is intentionally environment-gated by isolatedPostgresTestDSN. It
 // never connects unless CLOUD_API_TEST_DATABASE_URL passes the repository's
@@ -38,10 +49,9 @@ func TestAccountCenterStoreOwnershipEntitlementsAndIdentityTransaction(t *testin
 	t.Cleanup(raw.Close)
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	hash, err := auth.HashPassword("weak")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A legacy account whose password predates the 8-byte minimum: HashPassword
+	// now refuses to create such a hash, so build it the way it was stored.
+	hash := legacyPasswordHash("weak")
 	ownerEmail, otherEmail := integrationEmail(), integrationEmail()
 	var owner, other, legacy uuid.UUID
 	t.Cleanup(func() {
@@ -49,10 +59,12 @@ func TestAccountCenterStoreOwnershipEntitlementsAndIdentityTransaction(t *testin
 		defer cancel()
 		_, _ = raw.Exec(cleanup, `DELETE FROM users WHERE id=ANY($1)`, []uuid.UUID{owner, other, legacy})
 	})
-	if err := raw.QueryRow(ctx, `INSERT INTO users(email,password_hash) VALUES($1,$2) RETURNING id`, ownerEmail, hash).Scan(&owner); err != nil {
+	// Owner and other already have a username, so they are not legacy rows and
+	// their email changes (and email conflicts) apply. Only legacy keeps its email.
+	if err := raw.QueryRow(ctx, `INSERT INTO users(email,password_hash,username) VALUES($1,$2,$3) RETURNING id`, ownerEmail, hash, "owner_00").Scan(&owner); err != nil {
 		t.Fatal("insert owner")
 	}
-	if err := raw.QueryRow(ctx, `INSERT INTO users(email,password_hash) VALUES($1,$2) RETURNING id`, otherEmail, hash).Scan(&other); err != nil {
+	if err := raw.QueryRow(ctx, `INSERT INTO users(email,password_hash,username) VALUES($1,$2,$3) RETURNING id`, otherEmail, hash, "other_00").Scan(&other); err != nil {
 		t.Fatal("insert other")
 	}
 	legacyEmail := integrationEmail()
@@ -67,8 +79,8 @@ func TestAccountCenterStoreOwnershipEntitlementsAndIdentityTransaction(t *testin
 		at      time.Time
 	}{{owner, 7, now.Add(-2 * time.Minute)}, {other, 99, now.Add(-time.Minute)}, {owner, 11, now}} {
 		entitlement := uuid.New()
-		if _, err := raw.Exec(ctx, `INSERT INTO entitlements(id,user_id,kind,starts_at,expires_at) VALUES($1,$2,'trial',$3,$4)`, entitlement, fixture.user, now.Add(-time.Hour), now.Add(24*time.Hour)); err != nil {
-			t.Fatal("insert entitlement")
+		if _, err := raw.Exec(ctx, `INSERT INTO entitlements(id,user_id,kind,starts_at,expires_at) VALUES($1,$2,'trial',$3,$4)`, entitlement, fixture.user, now.Add(-time.Hour), now.Add(-time.Hour).Add(3*24*time.Hour)); err != nil {
+			t.Fatalf("insert entitlement: %v", err)
 		}
 		session := uuid.New()
 		if _, err := raw.Exec(ctx, `INSERT INTO translation_sessions(id,user_id,entitlement_id,install_id,jti,expires_at,created_at,ended_at) VALUES($1,$2,$3,$4,$5,$6,$7,$7)`, session, fixture.user, entitlement, "account-store-"+uuid.NewString(), uuid.New(), now.Add(time.Hour), fixture.at); err != nil {

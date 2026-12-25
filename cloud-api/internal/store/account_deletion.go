@@ -85,16 +85,33 @@ func (p *Postgres) DeleteAccount(ctx context.Context, x domain.DeleteAccountPara
 		if _, err := t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,$2), termination_reason=COALESCE(termination_reason,$3) WHERE user_id=$1 AND expires_at>$2 AND ended_at IS NULL AND revoked_at IS NULL`, x.UserID, now, string(domain.TerminationUserDisabled)); err != nil {
 			return storeErr(err)
 		}
+		// Device rows name the user's hardware (model, platform, version);
+		// nothing references them, so they are removed outright.
+		if _, err := t.Exec(ctx, `DELETE FROM user_devices WHERE user_id=$1`, x.UserID); err != nil {
+			return storeErr(err)
+		}
 		// Entitlements are revoked so no paid benefit outlives the account.
 		if _, err := t.Exec(ctx, `UPDATE entitlements SET revoked_at=COALESCE(revoked_at,$2) WHERE user_id=$1 AND revoked_at IS NULL`, x.UserID, now); err != nil {
 			return storeErr(err)
 		}
-		// Every encrypted history body is cleared and tombstoned; already
-		// tombstoned rows keep their original timestamps.
-		if _, err := t.Exec(ctx, `UPDATE history_turns SET nonce=NULL,ciphertext=NULL,deleted_at=COALESCE(deleted_at,$2) WHERE user_id=$1 AND deleted_at IS NULL`, x.UserID, now); err != nil {
+		return clearAccountHistory(ctx, t, x.UserID, now)
+	})
+}
+
+// clearAccountHistory clears and tombstones everything sealed under a user's
+// history key: turns, project documents, recordings and session titles.
+// Already tombstoned rows keep their original timestamps.
+func clearAccountHistory(ctx context.Context, t pgx.Tx, user uuid.UUID, now time.Time) error {
+	for _, statement := range []string{
+		`UPDATE history_turns SET nonce=NULL,ciphertext=NULL,deleted_at=COALESCE(deleted_at,$2) WHERE user_id=$1 AND deleted_at IS NULL`,
+		`UPDATE history_projects SET key_version=NULL,nonce=NULL,ciphertext=NULL,updated_at=$2,deleted_at=GREATEST($2::timestamptz,created_at) WHERE user_id=$1 AND deleted_at IS NULL`,
+		// The cleaner then removes the recordings' files.
+		tombstoneRecordings,
+		`UPDATE history_sessions SET title_key_version=NULL,title_nonce=NULL,title_ciphertext=NULL,title_updated_at=NULL,project_id=NULL,deleted_at=COALESCE(deleted_at,$2) WHERE user_id=$1 AND deleted_at IS NULL`,
+	} {
+		if _, err := t.Exec(ctx, statement, user, now); err != nil {
 			return storeErr(err)
 		}
-		_, err = t.Exec(ctx, `UPDATE history_sessions SET deleted_at=COALESCE(deleted_at,$2) WHERE user_id=$1 AND deleted_at IS NULL`, x.UserID, now)
-		return storeErr(err)
-	})
+	}
+	return nil
 }

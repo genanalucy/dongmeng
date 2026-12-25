@@ -16,7 +16,10 @@ type UsageSummary struct {
 type AccountOverview struct {
 	User        User
 	Entitlement *Entitlement
-	Usage       UsageSummary
+	// PeriodStartsAt is when the entitlement's current period began: the
+	// latest renewal for an App Store subscription, StartsAt otherwise.
+	PeriodStartsAt time.Time
+	Usage          UsageSummary
 }
 
 type AccountIdentity struct {
@@ -53,6 +56,7 @@ type DeleteAccountParams struct {
 }
 
 type AccountStore interface {
+	UsageStatsStore
 	AccountOverview(context.Context, uuid.UUID) (AccountOverview, error)
 	ListAccountUsage(context.Context, uuid.UUID, int, int) ([]AccountUsage, error)
 	UpdateIdentity(context.Context, UpdateIdentityParams) (User, error)

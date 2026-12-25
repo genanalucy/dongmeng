@@ -31,6 +31,15 @@ type RouterOptions struct {
 	// Registration is captcha-only; a nil service keeps both endpoints fail
 	// closed.
 	Captcha *auth.CaptchaService
+	// AppleSignIn enables POST /api/v1/auth/apple; nil keeps the route
+	// mounted but failing closed with 503 apple_sign_in_not_enabled.
+	AppleSignIn *auth.AppleVerifier
+	// AppStore enables App Store purchases, restore and server notifications;
+	// nil keeps those routes failing closed with 503 app_store_not_enabled.
+	AppStore *AppStoreOptions
+	// Recordings is present only after RECORDINGS_ENABLED's fail-closed config
+	// validation has succeeded; nil leaves every recording route absent.
+	Recordings *RecordingOptions
 }
 
 func noStore(next http.Handler) http.Handler {
@@ -87,6 +96,7 @@ func NewRouter(options RouterOptions) http.Handler {
 	router.Get("/api/v1/health", health)
 	router.Get("/api/v1/ready", ready)
 	router.Get("/api/v1/config", publicConfig)
+	router.Get("/api/v1/languages", publicLanguages(options.Config.SpeechLanguages))
 	router.Get("/api/v1/app-update", appUpdate(options.Config.AppUpdate))
 	verification := options.Verification
 	if verification == nil {
@@ -109,6 +119,13 @@ func NewRouter(options RouterOptions) http.Handler {
 	}
 	service := auth.AuthorizationService{Store: options.Store, EntitlementLifecycle: options.Store, Tokens: options.Tokens, MaxConcurrentSessions: auth.TwoActiveTranslationSessionLimit}
 	api := api{store: options.Store, tokens: options.Tokens, authorizer: service, sessionAuthorizer: service, agentServiceToken: options.Config.AgentServiceToken, verification: verification, registrationVerification: registrationVerification, captcha: options.Captcha, historyCipher: options.HistoryCipher, logger: logger, now: now}
+	if options.AppleSignIn != nil {
+		api.apple = options.AppleSignIn
+	}
+	api.appStore = options.AppStore
+	api.recordings = options.Recordings
+	api.recordingMaxBytes = options.Config.RecordingsMaxBytes
+	api.recordingUserMaxBytes = options.Config.RecordingsUserMaxBytes
 	// The internal Agent service boundary is mounted only when the deployment
 	// configures the shared service token. It stays outside the public
 	// /api/v1 surface, and the public reverse proxy must additionally be
@@ -126,19 +143,28 @@ func NewRouter(options RouterOptions) http.Handler {
 	router.Post("/api/v1/admin/setup", api.adminSetup)
 	router.Post("/api/v1/auth/register", api.register)
 	router.Post("/api/v1/auth/login", api.login)
+	router.Post("/api/v1/auth/apple", api.appleSignIn)
+	// Called by Apple; authenticity comes from the signed payload itself.
+	router.Post("/api/v1/app-store/notifications", api.appStoreNotification)
 	router.Post("/api/v1/auth/refresh", api.refresh)
 	router.Group(func(r chi.Router) {
 		r.Use(api.require)
 		r.Post("/api/v1/auth/logout", api.logout)
 		r.Get("/api/v1/users/me", api.me)
 		r.Get("/api/v1/users/me/devices", api.devices)
+		r.Delete("/api/v1/users/me/devices/{deviceID}", api.signOutDevice)
+		r.Post("/api/v1/users/me/devices/sign-out-others", api.signOutOtherDevices)
 		r.Get("/api/v1/account/overview", api.accountOverview)
 		r.Get("/api/v1/account/usage", api.accountUsage)
+		r.Get("/api/v1/account/usage/stats", api.accountUsageStats)
+		r.Get("/api/v1/account/usage/sessions", api.accountUsageSessions)
 		r.Get("/api/v1/account/identity", api.accountIdentityProfile)
 		r.Patch("/api/v1/account/identity", api.accountIdentity)
 		r.Delete("/api/v1/account", api.deleteAccount)
 		r.Get("/api/v1/entitlements/current", api.entitlement)
 		r.Post("/api/v1/redemptions", api.redeem)
+		r.Post("/api/v1/purchases/apple", api.purchasesApple)
+		r.Get("/api/v1/subscriptions/current", api.subscriptionCurrent)
 		r.Post("/api/v1/translation-sessions", api.session)
 		r.Get("/api/v1/translation-sessions", api.sessions)
 		r.Post("/api/v1/translation-sessions/{sessionID}/end", api.sessionTerminal(false))
@@ -152,6 +178,12 @@ func NewRouter(options RouterOptions) http.Handler {
 			r.Get("/api/v1/history/sync/pull", api.historyPull)
 			r.Delete("/api/v1/history/sessions/{sessionID}", api.historyDelete)
 			r.Patch("/api/v1/history/sessions/{sessionID}/title", api.historyTitle)
+			if options.Config.RecordingsEnabled && options.Recordings != nil {
+				r.Get("/api/v1/history/sessions/{sessionID}/recordings", api.recordingList)
+				r.Put("/api/v1/history/sessions/{sessionID}/recordings/{recordingID}", api.recordingUpload)
+				r.Get("/api/v1/history/sessions/{sessionID}/recordings/{recordingID}", api.recordingDownload)
+				r.Delete("/api/v1/history/sessions/{sessionID}/recordings/{recordingID}", api.recordingDelete)
+			}
 		}
 		r.Group(func(ad chi.Router) {
 			ad.Use(api.admin)

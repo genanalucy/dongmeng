@@ -61,3 +61,30 @@ manually mark unknown migrations as applied.
 `docker compose up` runs the same runner after PostgreSQL becomes healthy and
 before starting `cloud-api`. The published PostgreSQL host mapping remains
 `127.0.0.1:15432:5432`.
+
+## Cloud copies of recordings (optional)
+
+Off by default. The server then exposes no recording routes and stores no audio.
+API.md documents the routes.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RECORDINGS_ENABLED` | `false` | Mounts the routes. Requires `HISTORY_ENABLED=true` with its key |
+| `RECORDINGS_DIR` | none | Absolute path of an existing directory the service can write to |
+| `RECORDINGS_MAX_BYTES` | `104857600` (100 MiB) | Largest single recording, about 7 hours at 14 MB per hour |
+| `RECORDINGS_USER_MAX_BYTES` | `2147483648` (2 GiB) | Total per user, about 150 hours |
+
+With recordings enabled, a missing or unwritable directory, disabled history, or
+invalid limits stop startup.
+
+- Apply migration `000021_history_recordings` before starting this version, even
+  with recordings disabled: deleting a session or account uses its table.
+- Create the directory with mode `0700`, owned by the service user, on a volume
+  sized for the expected users. There is no limit across all users.
+- Files are encrypted under `HISTORY_ROOT_KEY`; losing that key loses the audio.
+  The directory and the database belong together: back up and restore both.
+- A reverse proxy must allow request bodies of `RECORDINGS_MAX_BYTES` and
+  transfers of up to an hour.
+- Several instances must share one directory.
+- After switching the feature off, deletions still mark recordings as deleted,
+  but the files stay until it is on again. To retire it, delete the directory.

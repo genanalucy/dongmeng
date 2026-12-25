@@ -46,7 +46,8 @@ func (m RefreshManager) IssueInFamily(ctx context.Context, userID, familyID uuid
 }
 
 // Rotate relies on RefreshTokenStore.RotateRefreshToken to detect reuse and
-// atomically revoke the entire token family. Every store error, including a
+// atomically revoke the entire token family. A client that never received the
+// answer may present the same token again (domain.RefreshToken.RetryableAt). Every store error, including a
 // replay rejection, returns an empty RefreshIssue. A successful result is also
 // rejected unless it identifies the requested lineage and replacement.
 func (m RefreshManager) Rotate(ctx context.Context, current string, ttl time.Duration, now time.Time) (RefreshIssue, error) {
@@ -88,8 +89,11 @@ func validRotation(old, next domain.RefreshToken, oldHash, newHash []byte, now, 
 	if (old.RevokedAt == nil) != (old.ReplacedByID == nil) {
 		return false
 	}
-	if old.RevokedAt != nil && (!timesEqualAtStoragePrecision(*old.RevokedAt, now) || *old.ReplacedByID != next.ID) {
-		return false
+	if old.RevokedAt != nil {
+		// A retry keeps the time of the first rotation.
+		if !domain.WithinRefreshRetry(*old.RevokedAt, now) || *old.ReplacedByID != next.ID {
+			return false
+		}
 	}
 	if !next.Valid() || next.UserID != old.UserID || next.FamilyID != old.FamilyID || !SecretHashEqual(next.TokenHash, newHash) {
 		return false

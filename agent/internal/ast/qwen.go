@@ -16,6 +16,10 @@ import (
 
 const qwenModel = "qwen3.5-livetranslate-flash-realtime"
 
+// qwenSetupTimeout bounds session.update + session.updated after the dial.
+// A variable so tests can shorten it.
+var qwenSetupTimeout = 10 * time.Second
+
 // QwenError is safe to expose as a product error code; it never retains credentials.
 type QwenError struct{ Code string }
 
@@ -56,16 +60,21 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 		return nil, QwenError{Code: "QWEN_CONNECT_FAILED"}
 	}
 	session := &qwenSession{conn: conn, sink: sink, done: make(chan struct{})}
+	// Bound the whole handshake, not just the dial: while Start runs nobody
+	// reads the client socket, so a stalled upstream would otherwise hold the
+	// goroutine and the upstream socket until the session token expires.
+	setupCtx, cancelSetup := context.WithTimeout(ctx, qwenSetupTimeout)
+	defer cancelSetup()
 	update := map[string]any{"type": "session.update", "session": map[string]any{
 		"modalities": []string{"text", "audio"}, "input_audio_format": "pcm", "output_audio_format": "pcm",
 		"input_audio_transcription": map[string]string{"model": "qwen3-asr-flash-realtime", "language": request.SourceLanguage},
 		"translation":               map[string]string{"language": request.TargetLanguage},
 	}}
-	if err := session.write(ctx, update); err != nil {
+	if err := session.write(setupCtx, update); err != nil {
 		_ = conn.CloseNow()
 		return nil, QwenError{Code: "QWEN_SESSION_UPDATE_FAILED"}
 	}
-	if err := session.awaitConfigured(ctx); err != nil {
+	if err := session.awaitConfigured(setupCtx); err != nil {
 		_ = conn.CloseNow()
 		return nil, err
 	}

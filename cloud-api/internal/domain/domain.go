@@ -31,6 +31,9 @@ var (
 	ErrRegistrationVerificationFailed = errors.New("registration verification failed")
 	ErrCaptchaFailed                  = errors.New("captcha failed")
 	ErrRateLimited                    = errors.New("rate limited")
+	// ErrStoreUnavailable marks a transient backing-store failure (database
+	// unreachable, query timeout). Callers must not treat it as a denial.
+	ErrStoreUnavailable = errors.New("store unavailable")
 	// ErrSetupUnavailable deliberately covers missing, expired, consumed, and
 	// invalid setup challenges so the public boundary cannot disclose state.
 	ErrSetupUnavailable = errors.New("setup unavailable")
@@ -369,6 +372,10 @@ type AdminPasswordChangeParams struct {
 type Device struct {
 	ID         uuid.UUID `json:"id"`
 	InstallID  string    `json:"install_id"`
+	Platform   string    `json:"platform,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	AppVersion string    `json:"app_version,omitempty"`
+	Virtual    string    `json:"virtual,omitempty"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 	CreatedAt  time.Time `json:"created_at"`
 }
@@ -378,6 +385,9 @@ type EntitlementKind string
 const (
 	EntitlementTrial   EntitlementKind = "trial"
 	EntitlementPackage EntitlementKind = "package"
+	// EntitlementSubscription follows an App Store subscription: its period
+	// is the App Store expiry, extended on renewal, so it has no fixed length.
+	EntitlementSubscription EntitlementKind = "subscription"
 )
 
 type Entitlement struct {
@@ -440,6 +450,8 @@ func (e Entitlement) Valid() bool {
 		return e.ExpiresAt.Equal(e.StartsAt.Add(TrialDuration))
 	case EntitlementPackage:
 		return e.ExpiresAt.Equal(e.StartsAt.Add(RedemptionDuration))
+	case EntitlementSubscription:
+		return true
 	default:
 		return false
 	}
@@ -463,6 +475,30 @@ func (t RefreshToken) Valid() bool {
 	return t.ID != uuid.Nil && t.UserID != uuid.Nil && t.FamilyID != uuid.Nil && len(t.TokenHash) == 32 && !t.ExpiresAt.IsZero()
 }
 
+// RefreshRetryWindow is how long a rotated refresh token may be presented again
+// when its answer never arrived: the network dropped it, or the server failed
+// after committing the rotation. A day covers an app that was closed right after
+// that and opened again hours later. Using the replacement for a refresh, signing
+// out or removing the device still ends the retry at once.
+const RefreshRetryWindow = 24 * time.Hour
+
+// WithinRefreshRetry allows a little clock skew: two requests that raced for
+// the same row commit in either order, whatever their own clocks said.
+func WithinRefreshRetry(revokedAt, now time.Time) bool {
+	age := now.Sub(revokedAt)
+	return age >= -time.Minute && age <= RefreshRetryWindow
+}
+
+// RetryableAt reports whether presenting the rotated token t again is a client
+// retrying a lost answer rather than a replay. That holds only while its
+// replacement was never used. Issuing another replacement revokes the unused
+// one without a link of its own, so whoever holds it is caught as a replay.
+func (t RefreshToken) RetryableAt(now time.Time, replacement RefreshToken) bool {
+	return t.RevokedAt != nil && t.ReplacedByID != nil && *t.ReplacedByID == replacement.ID &&
+		WithinRefreshRetry(*t.RevokedAt, now) && now.Before(t.ExpiresAt) &&
+		replacement.UserID == t.UserID && replacement.FamilyID == t.FamilyID && replacement.ActiveAt(now)
+}
+
 type TranslationSession struct {
 	ID                uuid.UUID  `json:"id"`
 	UserID            uuid.UUID  `json:"user_id"`
@@ -474,6 +510,11 @@ type TranslationSession struct {
 	EndedAt           *time.Time `json:"ended_at,omitempty"`
 	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
 	TerminationReason string     `json:"termination_reason,omitempty"`
+	// SourceLanguage and TargetLanguage are the pair the client reported when
+	// it started the session, for the usage statistics; both empty when it
+	// reported none. They are written with the session itself.
+	SourceLanguage string `json:"source_language,omitempty"`
+	TargetLanguage string `json:"target_language,omitempty"`
 }
 
 // TranslationTerminationReason explains why a translation session stopped
@@ -721,7 +762,9 @@ type RefreshTokenStore interface {
 	CreateRefreshToken(context.Context, CreateRefreshParams) (RefreshToken, error)
 	// RotateRefreshToken must atomically revoke the current token, create its
 	// replacement in the same family, and revoke the entire family when a
-	// previously revoked token hash is presented again.
+	// previously revoked token hash is presented again. The one exception is a
+	// retry (RefreshToken.RetryableAt): it revokes the unused replacement and
+	// links the old token to a new one, keeping the original revocation time.
 	RotateRefreshToken(context.Context, []byte, []byte, time.Time, time.Time) (RefreshToken, RefreshToken, error)
 	RevokeRefreshToken(context.Context, []byte, time.Time) error
 }
@@ -782,7 +825,9 @@ type Store interface {
 	ListUsageRecords(context.Context, uuid.UUID, int, int) ([]UsageRecord, error)
 	ListTranslationSessions(context.Context, uuid.UUID, int, int) ([]TranslationSession, error)
 	ListDevices(context.Context, uuid.UUID) ([]Device, error)
+	DeviceStore
 	ListAuditLogs(context.Context, int, int) ([]AuditLog, error)
 	AccountStore
 	HistoryStore
+	RecordingStore
 }

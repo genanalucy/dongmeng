@@ -37,6 +37,43 @@ func TestLimiterRefillsAndDoesNotTrustForwardingHeaders(t *testing.T) {
 	}
 }
 
+// Behind the local reverse proxy every request comes from loopback; the
+// limiter must still bucket each real client separately.
+func TestLimiterBucketsClientsBehindLoopbackProxy(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	limiter := NewLimiter(1, 1)
+	limiter.now = func() time.Time { return now }
+	handler := RequestID(limiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	request := func(forwarded string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "127.0.0.1:50000"
+		if forwarded != "" {
+			req.Header.Set("X-Forwarded-For", forwarded)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response.Code
+	}
+	if status := request("198.51.100.1"); status != http.StatusNoContent {
+		t.Fatalf("client A first status = %d", status)
+	}
+	if status := request("198.51.100.2"); status != http.StatusNoContent {
+		t.Fatalf("client B was throttled by client A, status = %d", status)
+	}
+	if status := request("198.51.100.1"); status != http.StatusTooManyRequests {
+		t.Fatalf("client A second status = %d", status)
+	}
+	// A chained or padded header is not trusted: it falls back to the peer.
+	if status := request("198.51.100.3, 198.51.100.4"); status != http.StatusNoContent {
+		t.Fatalf("loopback bucket first status = %d", status)
+	}
+	if status := request(""); status != http.StatusTooManyRequests {
+		t.Fatalf("loopback bucket second status = %d", status)
+	}
+}
+
 func TestLimiterCapsVisitorMemory(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	limiter := NewLimiter(1, 1)
