@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import OSLog
 import LiveTransCore
@@ -11,6 +12,9 @@ final class TranslationController: ObservableObject {
         case listening
         case failed(String)
     }
+
+    /// 没给麦克风权限。文案照 Figma `21:17876`；主屏按这句给「去设置」。
+    nonisolated static let microphoneDenied = "麦克风权限已关闭"
 
     /// `near` 是拿手机的人，`far` 是对面的人。单向播报用 `near`。
     typealias Side = SubtitleTranscript.Side
@@ -31,6 +35,18 @@ final class TranslationController: ObservableObject {
     var isPaused: Bool { status.isPaused }
     /// 胶囊该显示哪一态；只有会话已经在收音（`.listening`）时才有。
     var capsuleState: SessionStatus.Capsule? { phase == .listening ? status.capsule : nil }
+    /// 面对面录音从什么时候开始；nil 是没在录。和有没有人按着话筒无关（2026-12-25 Ralph 定）。
+    @Published private(set) var recordingSince: Date?
+    /// 按了话筒、还没连上翻译服务。
+    @Published private(set) var isWaitingForService = false
+
+    enum RecordingOutcome: Equatable { case saved, cut }
+    /// 上一段录音存好没有；胶囊看过以后清掉。
+    @Published var recordingOutcome: RecordingOutcome?
+    private let recorder = AudioRecorder()
+    /// 这一段真正开始录的时间，用来分辨「点了一下就停」和「录了却没声音」。
+    private var recorderStarted: Date?
+
     /// 会话总时长 `mm:ss`（墙钟时间，暂停期间也算）。
     func elapsedText(at now: Date = Date()) -> String { status.elapsedText(at: now) }
 
@@ -43,9 +59,20 @@ final class TranslationController: ObservableObject {
     private var socket: URLSessionWebSocketTask?
     private var grant: TranslationSessionGrant?
     private let capture = AudioCapture()
+    private var audioObservers: [NSObjectProtocol] = []
+    /// 是电话、闹钟让它暂停的，不是用户按的。
+    private var pausedByInterruption = false
     private let player = TTSPlayer()
     private var conversation: FaceToFaceSession?
-    var hasConversation: Bool { conversation != nil }
+    /// 有人正按着话筒说话时，前一句翻译失败了：先记着，松手再提示，不然那一句就无声无息地没了。
+    private var missedError: String?
+    /// 已经结束、但还有句子没存的对话；选了「结束并保存」才写进存档。
+    private var ended: [FaceToFaceSession] = []
+    /// 点了「结束并保存」，还在等最后一句的。
+    private var closing: [FaceToFaceSession] = []
+    /// 截图用：没有真的对话，但主屏要停在对话中。
+    private var previewsConversation = false
+    var hasConversation: Bool { conversation != nil || previewsConversation }
     private var packetizer = PCMPacketizer()
     /// 播报期间不往上推音频，避免把自己的播报再翻一遍。
     private var muted = false
@@ -75,6 +102,11 @@ final class TranslationController: ObservableObject {
         self.installId = installId
         self.history = history
         player.onDrained = { [weak self] in self?.muted = false }
+        // 手机空间满了：马上停下并提示，不让录音键空亮着。
+        recorder.onFailure = { [weak self] in
+            guard let self else { return }
+            if recordingSince != nil { stopRecording() } else { setRecording(false) }
+        }
     }
 
     /// 截图和预览用的假数据。
@@ -91,9 +123,18 @@ final class TranslationController: ObservableObject {
         return controller
     }
 
-    /// 面对面翻译中的截图数据：设计稿 21:15858 的句子，两边轮流说；`talking` 这一方正在收音。
-    static func conversationPreview(talking: Side) -> TranslationController {
+    /// 截图用：固定停在某个阶段（连接中、出错）。`conversation`：面对面对话还在进行，只是这一句失败了。
+    static func preview(phase: Phase, conversation: Bool = false) -> TranslationController {
         let controller = TranslationController(api: nil, installId: "preview")
+        controller.previewsConversation = conversation
+        controller.phase = phase
+        return controller
+    }
+
+    /// 面对面翻译中的截图数据：设计稿 21:15858 的句子，两边轮流说；`talking` 这一方正在收音。
+    /// `live`：没人在说，按住任意一侧话筒会多出一句，界面测试用。
+    static func conversationPreview(talking: Side, live: Bool = false, history: HistoryStore? = nil) -> TranslationController {
+        let controller = TranslationController(api: nil, installId: "preview", history: history)
         let now = Date()
         controller.transcript = SubtitleTranscript(lines: [
             Line(side: .far, source: "Customs inspections have been stricter recently.", translation: "海关最近查得比较严。", completedAt: now),
@@ -105,15 +146,92 @@ final class TranslationController: ObservableObject {
             Line(side: .near, source: "提单和装箱单都要准备好。", translation: "Please prepare the bill of lading and the packing list.", completedAt: now),
         ])
         controller.side = talking
-        controller.phase = .listening
+        controller.phase = live ? .idle : .listening
+        controller.previewsTurns = live
+        // `live` 从没录音开始，录音键由测试来按。
+        if !live { controller.startRecording() }
         return controller
+    }
+
+    /// 和画板「我方状态胶囊 · 整屏效果」同一批句子，新的在前。截图逐屏对照用。
+    private static let boardLines: [(Side, String, String)] = [
+        (.near, "提单和装箱单都要准备好。", "Please prepare the bill of lading and the packing list."),
+        (.far, "需要提前准备哪些文件？", "What documents should be prepared in advance?"),
+        (.near, "预计下周三到达。", "It is expected to arrive next Wednesday."),
+        (.far, "您好，请问这批货什么时候到港？", "Hello, when will this shipment arrive at the port?"),
+        (.near, "不用，直接过来就行。", "No, just come over."),
+        (.far, "需要预约吗？", "Do I need an appointment?"),
+        (.near, "可以，请带上身份证。", "Yes, please bring your ID."),
+        (.far, "可以明天早上来取吗？", "Can I pick it up tomorrow morning?"),
+        (.near, "下午六点。", "At six in the evening."),
+        (.far, "仓库今天几点关门？", "What time does the warehouse close today?"),
+        (.near, "有新消息我会马上通知您。", "I will let you know as soon as there is news."),
+        (.near, "货物可能要在港口多停几天。", "The goods may stay at the port for a few more days."),
+        (.near, "海关最近查得比较严。", "Customs inspections have been stricter recently."),
+        (.far, "这批货为什么延迟了？", "Why has this shipment been delayed?"),
+        (.near, "请把箱号发给我。", "Please send me the container number."),
+        (.near, "好的，我们马上安排。", "OK, we will arrange it right away."),
+        (.far, "运费已经付过了。", "The freight has already been paid."),
+        (.far, "我是上周下的单。", "I placed the order last week."),
+        (.near, "没关系，慢慢来。", "No problem, take your time."),
+        (.far, "发票上有，我找一下。", "It is on the invoice, let me find it."),
+        (.near, "订单号是多少？", "What is the order number?"),
+        (.near, "请稍等，我帮您查。", "One moment, let me check for you."),
+        (.far, "你好，我想查一下货物的情况。", "Hello, I would like to check on my shipment."),
+        (.near, "早上好，有什么可以帮您？", "Good morning, how can I help you?"),
+    ]
+
+    /// 截图用：面对面对话中有 `count` 句。`talking` 这一方正按着话筒，nil 是没人在说。
+    static func boardPreview(count: Int, talking: Side? = nil, recording: Bool = false) -> TranslationController {
+        let controller = TranslationController(api: nil, installId: "preview")
+        let now = Date()
+        controller.transcript = SubtitleTranscript(lines: boardLines.prefix(count).reversed().map { side, near, far in
+            side == .near ? Line(side: .near, source: near, translation: far, completedAt: now)
+                : Line(side: .far, source: far, translation: near, completedAt: now)
+        })
+        controller.previewsConversation = true
+        controller.previewsTurns = true
+        if let talking {
+            controller.side = talking
+            controller.phase = .listening
+        }
+        if recording { controller.startRecording() }
+        return controller
+    }
+
+    private var previewsTurns = false
+    private var previewTurnID: UUID?
+
+    /// 界面测试用的一轮：按住先出占位句，松手后原文和译文一起到。
+    private func previewTurn(_ side: Side, pressed: Bool) {
+        if pressed {
+            let id = UUID()
+            var timeline = ConversationTimeline()
+            timeline.begin(id, side: side)
+            timeline.reveal(id)
+            let waiting = timeline.shown
+            previewTurnID = id
+            Task {
+                try? await Task.sleep(for: .seconds(TalkTurn.minimum))
+                guard previewTurnID == id else { return }
+                transcript = SubtitleTranscript(lines: lines + waiting)
+            }
+        } else if let id = previewTurnID {
+            previewTurnID = nil
+            guard lines.last?.id == id else { return }
+            let isNear = side == .near
+            let done = Line(id: id, side: side, source: isNear ? "好的，我马上整理。" : "How many copies do we need?",
+                            translation: isNear ? "OK, I will get them ready now." : "一共需要几份？", completedAt: Date())
+            transcript = SubtitleTranscript(lines: Array(lines.dropLast()) + [done])
+        }
     }
 
     func beginConversation(source: String, target: String) {
         guard !isActive, conversation == nil, let api else { return }
         phase = .idle
+        missedError = nil
         let previous = lines
-        let session = FaceToFaceSession(api: api, installId: installId, history: history, player: player)
+        let session = FaceToFaceSession(api: api, installId: installId, history: history, player: player, recorder: recorder)
         session.onLines = { [weak self] newLines in
             self?.transcript = SubtitleTranscript(lines: previous + newLines)
         }
@@ -121,17 +239,129 @@ final class TranslationController: ObservableObject {
             guard let self else { return }
             if let speaker { side = speaker }
             phase = speaker == nil ? .idle : .listening
+            if speaker == nil, let message = missedError {
+                missedError = nil
+                phase = .failed(message)
+            }
         }
         session.onError = { [weak self, weak session] message in
-            guard let self, let session, conversation === session, !isActive else { return }
-            if session.stopped { conversation = nil }
+            guard let self, let session, conversation === session else { return }
+            guard !isActive else {
+                missedError = message
+                return
+            }
+            if session.stopped {
+                stopRecording()
+                // 没给麦克风权限就没有声音可存，只提示权限。
+                if message == Self.microphoneDenied { recordingOutcome = nil }
+                retire(session)
+                conversation = nil
+            }
             phase = .failed(message)
+        }
+        session.onWaiting = { [weak self] waiting in
+            guard let self, isWaitingForService != waiting else { return }
+            isWaitingForService = waiting
         }
         conversation = session
         session.prepare(source: source, target: target)
     }
 
+    // MARK: - 录音
+
+    /// 开始录音：整段麦克风的声音写进手机，这期间说的句子跟着存进存档。随时可以开始、随时可以停。
+    func startRecording() {
+        guard recordingSince == nil, conversation != nil || api == nil else { return }
+        let archive = FaceToFaceSession.Archive()
+        recordingOutcome = nil
+        recorderStarted = Date()
+        recorder.start(RecordingName(sessionId: archive.id, kind: .faceToFace, startedAt: archive.startedAt), in: history?.recordings)
+        conversation?.archive = archive
+        recordingSince = archive.startedAt
+    }
+
+    /// 停止录音，自动存好，不问（2026-12-25 Ralph 定）。对话不受影响。
+    func stopRecording() {
+        guard recordingSince != nil else { return }
+        recordingSince = nil
+        conversation?.archive = nil
+        #if DEBUG || PREVIEW_BYPASS
+        // 预览没有麦克风，写一段提示音，走同一条保存的路。
+        if api == nil { recorder.append(RecordingFiles.sampleTone(seconds: 3)) }
+        #endif
+        finishRecording()
+    }
+
+    private func finishRecording() {
+        let started = recorderStarted
+        recorderStarted = nil
+        guard let result = recorder.finish() else { return }
+        guard let history else {
+            // 截图用的控制器没有存档。
+            recordingOutcome = .saved
+            return
+        }
+        guard result.seconds >= 1 else {
+            history.recordings?.discard(result.name)
+            // 点一下就停的不算；写不进去，或者录了一会儿却没有声音，要说一声。
+            if result.isCut || started.map({ Date().timeIntervalSince($0) > 2 }) == true { recordingOutcome = .cut }
+            return
+        }
+        history.saveRecording(result.name, seconds: result.seconds)
+        recordingOutcome = result.isCut ? .cut : .saved
+    }
+
+    /// 「结束并保存」：没跟着录音存的句子也写进存档。
+    func saveConversation() {
+        for session in ended { session.saveUnsaved() }
+        ended = []
+        conversation?.saveUnsaved()
+    }
+
+    /// 面对面「结束并保存」：屏幕马上清空，正在翻的最后一句翻完再存。
+    func closeConversation() {
+        stopRecording()
+        for session in ended { session.saveUnsaved() }
+        if let session = conversation {
+            conversation = nil
+            closing.append(session)
+            session.close(project: history?.reservePendingProject()) { [weak self, weak session] in self?.closing.removeAll { $0 === session } }
+        }
+        missedError = nil
+        isWaitingForService = false
+        phase = .idle
+        clearLines()
+    }
+
+    /// 换了账户：上一个人的句子不能留在屏幕上，也不能存进下一个人的存档。
+    func forget() {
+        stop()
+        for session in closing { session.discard() }
+        closing = []
+        clearLines()
+        recordingOutcome = nil
+        clearFailure()
+    }
+
+    /// 收掉屏幕上的句子，没存的也不再留着。
+    func clearLines() {
+        ended = []
+        transcript = SubtitleTranscript()
+    }
+
+    /// 有翻好了、却没跟着录音存进存档的句子。
+    var hasUnsaved: Bool { !ended.isEmpty || conversation?.hasUnsaved == true }
+    /// 刚说完、还没翻好的句子。
+    var hasPending: Bool { conversation?.hasPending == true }
+
+    private func retire(_ session: FaceToFaceSession) {
+        if session.hasUnsaved { ended.append(session) }
+        isWaitingForService = false
+    }
+
     func setConversationInputVisible(_ visible: Bool) {
+        // 系统不保证通话结束一定通知到，回到主屏时再试一次。
+        if visible, pausedByInterruption { resume() }
         conversation?.setInputVisible(visible)
     }
 
@@ -143,6 +373,7 @@ final class TranslationController: ObservableObject {
             // 截图和界面测试预览不打开真实麦克风。
             self.side = side
             phase = pressed ? .listening : .idle
+            if previewsTurns { previewTurn(side, pressed: pressed) }
         }
     }
 
@@ -159,7 +390,7 @@ final class TranslationController: ObservableObject {
         guard await AudioSessionSetup.requestMicrophone() else {
             if attempt == self.attempt {
                 finish()
-                phase = .failed("麦克风权限被关闭")
+                phase = .failed(Self.microphoneDenied)
             }
             return
         }
@@ -193,10 +424,20 @@ final class TranslationController: ObservableObject {
         }
     }
 
-    /// 开始 / 停止存档这段对话。翻译不受影响；录音中定稿的句子由 `recordIfNeeded` 写进存档（再同步到云端）。
+    /// 单向播报：开始 / 停止录音。翻译不受影响；录音中的声音存进手机，定稿的句子由 `recordIfNeeded` 写进存档（再同步到云端）。
     func setRecording(_ recording: Bool) {
         guard phase == .listening else { return }
         status.setRecording(recording)
+        if recording, let session = historySession {
+            if recorderStarted == nil { recorderStarted = Date() }
+            // 停过再开，接着写同一个文件。
+            recorder.start(RecordingName(sessionId: session.id, kind: session.kind, startedAt: session.startedAt),
+                           in: history?.recordings)
+            // 空间已经满过：不亮灯，结束时提示「录音未完整保存」。
+            if recorder.isBroken { setRecording(false) }
+        } else {
+            recorder.pause()
+        }
     }
 
     /// 暂停：停止收音、不再推音频；会话保留，不发 finish、不调 /end。
@@ -211,10 +452,63 @@ final class TranslationController: ObservableObject {
     func resume() {
         guard phase == .listening, status.isPaused else { return }
         do {
+            // 来过电话的话，音频会话已经被系统关掉，要重新打开。
+            try AudioSessionSetup.activate()
             try capture.start()
             status.resume(at: Date())
+            pausedByInterruption = false
         } catch {
-            fail(error)
+            capture.stop()
+            // 电话还没挂断：留在「已暂停」，不结束这一段。
+            if !pausedByInterruption { fail(error) }
+        }
+    }
+
+    /// 单向播报时来电话、闹钟响：先暂停（不计用量），结束后自己接着收。插拔耳机会让收音引擎停下，换上新的输入格式重开。
+    private func watchAudio() {
+        stopWatchingAudio()
+        let center = NotificationCenter.default
+        audioObservers = [
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+                MainActor.assumeIsolated {
+                    self?.interruptionChanged(began: raw == AVAudioSession.InterruptionType.began.rawValue)
+                }
+            },
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: capture.engine, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.restartCapture() }
+            },
+        ]
+    }
+
+    private func stopWatchingAudio() {
+        audioObservers.forEach(NotificationCenter.default.removeObserver)
+        audioObservers = []
+        pausedByInterruption = false
+    }
+
+    private func interruptionChanged(began: Bool) {
+        if began {
+            guard phase == .listening else { return }
+            // 没念完的译文不会再有「念完了」的回调，不清掉就一直不收音。
+            player.stop()
+            muted = false
+            guard !status.isPaused else { return }
+            pause()
+            pausedByInterruption = true
+        } else if pausedByInterruption {
+            resume()
+        }
+    }
+
+    private func restartCapture() {
+        guard phase == .listening, !status.isPaused, !capture.engine.isRunning else { return }
+        capture.stop()
+        do {
+            try capture.start()
+        } catch {
+            pause()
+            pausedByInterruption = true
         }
     }
 
@@ -228,15 +522,23 @@ final class TranslationController: ObservableObject {
         stop()
     }
 
+    /// 用户看过失败提示，收掉胶囊。
+    func clearFailure() {
+        if case .failed = phase { phase = .idle }
+    }
+
     private func finishStream() {
         if let tail = packetizer.flush() { socket?.send(.data(tail)) { _ in } }
         socket?.send(.string(AgentProtocol.finishMessage)) { _ in }
     }
 
     func stop() {
+        stopRecording()
         if let conversation {
             conversation.stop()
+            retire(conversation)
             self.conversation = nil
+            missedError = nil
             phase = .idle
             return
         }
@@ -316,7 +618,8 @@ final class TranslationController: ObservableObject {
         do {
             try AudioSessionSetup.activate()
             let turn = attempt
-            capture.onSamples = { [weak self] samples in
+            capture.onSamples = { [weak self, recorder] samples in
+                recorder.append(samples)
                 Task { @MainActor in
                     guard let self, self.attempt == turn else { return }
                     self.push(samples)
@@ -324,6 +627,7 @@ final class TranslationController: ObservableObject {
             }
             try capture.start()
             status.begin(at: Date())
+            watchAudio()
             markStage("audio")
             phase = .listening
         } catch {
@@ -372,7 +676,9 @@ final class TranslationController: ObservableObject {
     private func teardown() {
         // 正在连接的那次 start() 回来后看到号变了，就不会再接着连。
         attempt += 1
+        stopWatchingAudio()
         capture.stop()
+        finishRecording()
         player.stop()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
