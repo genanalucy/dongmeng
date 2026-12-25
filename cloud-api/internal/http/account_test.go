@@ -99,7 +99,7 @@ func TestAccountOverviewUsesTokenSubjectAndHidesPrivateIdentity(t *testing.T) {
 			t.Fatalf("overview leaked %q: %s", private, body)
 		}
 	}
-	for _, required := range []string{`"username":"旧版用户"`, `"active":true`, `"remaining_seconds":3600`, `"audio_seconds":42`, `"session_count":3`} {
+	for _, required := range []string{`"username":"旧版用户"`, `"active":true`, `"remaining_seconds":3600`, `"period_starts_at":"2026-08-27T11:00:00Z"`, `"audio_seconds":42`, `"session_count":3`} {
 		if !strings.Contains(body, required) {
 			t.Fatalf("overview missing %q: %s", required, body)
 		}
@@ -311,7 +311,7 @@ func TestAccountResponsesUseOnlySafeJSONKeys(t *testing.T) {
 		method, path, body string
 		schema             jsonSchema
 	}{
-		{http.MethodGet, "/api/v1/account/overview", "", object(map[string]jsonSchema{"username": {}, "entitlement": object(map[string]jsonSchema{"kind": {}, "starts_at": {}, "expires_at": {}, "active": {}, "remaining_seconds": {}}), "usage": object(map[string]jsonSchema{"audio_seconds": {}, "session_count": {}, "last_used_at": {}})})},
+		{http.MethodGet, "/api/v1/account/overview", "", object(map[string]jsonSchema{"username": {}, "entitlement": object(map[string]jsonSchema{"kind": {}, "starts_at": {}, "period_starts_at": {}, "expires_at": {}, "active": {}, "remaining_seconds": {}}), "usage": object(map[string]jsonSchema{"audio_seconds": {}, "session_count": {}, "last_used_at": {}})})},
 		{http.MethodGet, "/api/v1/account/usage?limit=1&offset=0", "", object(map[string]jsonSchema{"usage": array(object(map[string]jsonSchema{"session_id": {}, "started_at": {}, "ended_at": {}, "duration_seconds": {}, "source_language": {}, "target_language": {}}))})},
 		{http.MethodPatch, "/api/v1/account/identity", `{"username":"alice_01","email":"alice@example.test","phone":"13800138000","current_password":"x"}`, object(map[string]jsonSchema{"id": {}, "username": {}, "role": {}, "created_at": {}})},
 	} {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -58,5 +59,19 @@ func TestRouterOptionsReceiveCaptchaServiceAndNoEmailVerificationWiring(t *testi
 	// configuration.
 	if options.RegistrationVerification != nil {
 		t.Fatal("router options wired a registration verification service")
+	}
+}
+
+func TestRouterOptionsWireRecordingsOnlyWhenEnabled(t *testing.T) {
+	options, err := newRouterOptions(config.Config{RecordingsDir: t.TempDir()}, nil, nil, nil)
+	if err != nil || options.Recordings != nil {
+		t.Fatalf("disabled recordings = %v, %v", options.Recordings, err)
+	}
+	options, err = newRouterOptions(config.Config{RecordingsEnabled: true, RecordingsDir: t.TempDir()}, nil, nil, nil)
+	if err != nil || options.Recordings == nil || options.Recordings.Blobs == nil || options.Recordings.Cleaner == nil {
+		t.Fatalf("enabled recordings = %v, %v", options.Recordings, err)
+	}
+	if _, err := newRouterOptions(config.Config{RecordingsEnabled: true, RecordingsDir: filepath.Join(t.TempDir(), "missing")}, nil, nil, nil); err == nil {
+		t.Fatal("a missing recordings directory did not stop startup")
 	}
 }

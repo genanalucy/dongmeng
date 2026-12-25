@@ -17,7 +17,20 @@ import (
 	"translator-agent/internal/config"
 	"translator-agent/internal/server"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
+
+// governanceHTTPClient is used for the once-a-second per-session Cloud
+// authorization poll. The default transport keeps only two idle connections
+// per host, so with more than two live sessions most polls paid for a new
+// TCP connection. Per-request deadlines come from the caller's context.
+func governanceHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}
 
 func allowedOrigins(extra string) map[string]struct{} {
 	origins := make(map[string]struct{}, len(server.DefaultOrigins))
@@ -37,6 +50,11 @@ func main() {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		logger.Error("agent configuration invalid", "error_code", "INVALID_CONFIGURATION")
+		os.Exit(1)
+	}
+	speechLanguages, err := speechlang.FromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("speech language configuration invalid", "error_code", "INVALID_SPEECH_LANGUAGES")
 		os.Exit(1)
 	}
 	sessionAuthConfig, err := config.LoadSessionAuth(os.Getenv)
@@ -63,7 +81,7 @@ func main() {
 	var cloudAuthorizer server.CloudAuthorizer
 	if sessionAuthConfig.CloudAuthorizeURL != "" {
 		cloudClient, err := cloudauth.NewClient(
-			sessionAuthConfig.CloudAuthorizeURL, sessionAuthConfig.CloudServiceToken, &http.Client{},
+			sessionAuthConfig.CloudAuthorizeURL, sessionAuthConfig.CloudServiceToken, governanceHTTPClient(),
 		)
 		if err != nil {
 			logger.Error("session authorization configuration invalid", "error_code", "INVALID_SESSION_AUTH_CONFIGURATION")
@@ -78,7 +96,8 @@ func main() {
 			ASTClient: ast.NewRoutingClient(ast.NewConfiguredClient(cfg), cfg),
 			Origins:   allowedOrigins(os.Getenv("TRANSLATOR_AGENT_EXTRA_ORIGINS")),
 			Logger:    logger, SessionVerifier: sessionVerifier,
-			CloudAuthorizer: cloudAuthorizer,
+			CloudAuthorizer:    cloudAuthorizer,
+			SupportedLanguages: speechLanguages,
 			Governance: server.GovernanceTimings{
 				Interval:  sessionAuthConfig.ReauthInterval,
 				Timeout:   sessionAuthConfig.ReauthTimeout,

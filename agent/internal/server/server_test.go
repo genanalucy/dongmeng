@@ -20,6 +20,7 @@ import (
 
 	"translator-agent/internal/ast"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
 
 const (
@@ -123,6 +124,11 @@ func (f *fakeSession) Close() error {
 	defer f.mu.Unlock()
 	f.closed = true
 	return nil
+}
+func (f *fakeSession) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
 }
 
 func testHTTPServer(client ast.Client) *httptest.Server {
@@ -623,7 +629,7 @@ func TestVolcengineStartFieldsAreParsedAndForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := parseStart(payload, false)
+	parsed, err := parseStart(payload, false, speechlang.Default())
 	if err != nil {
 		t.Fatalf("parseStart() error = %v", err)
 	}
@@ -678,7 +684,7 @@ func TestStartParsingAndLanguageValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := parseStart(payload, false); err != nil {
+		if _, err := parseStart(payload, false, speechlang.Default()); err != nil {
 			t.Fatalf("language %q should be accepted: %v", language, err)
 		}
 	}
@@ -724,10 +730,10 @@ func TestPCMSizeFinishAndDisconnect(t *testing.T) {
 	}
 	_ = conn.CloseNow()
 	deadline := time.Now().Add(time.Second)
-	for !fake.session.closed && time.Now().Before(deadline) {
+	for !fake.session.isClosed() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if !fake.session.closed {
+	if !fake.session.isClosed() {
 		t.Fatal("AST session was not closed after client disconnect")
 	}
 }

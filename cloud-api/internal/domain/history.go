@@ -15,6 +15,18 @@ import (
 const (
 	HistoryMaxLiveSessions = 1000
 	HistoryMaxLiveTurns    = 10000
+	HistoryMaxLiveProjects = 200
+)
+
+// History sync operation kinds. Project kinds were added after the original
+// three; pull only returns project-only changes to clients that ask for them.
+const (
+	HistoryTurnUpsert    = "turn.upsert"
+	HistorySessionDelete = "session.delete"
+	HistoryTitlePatch    = "title.patch"
+	HistoryProjectUpsert = "project.upsert"
+	HistoryProjectDelete = "project.delete"
+	HistorySessionMove   = "session.project"
 )
 
 // ErrHistoryLimitExceeded means the caller hit a live-session or live-turn cap.
@@ -29,8 +41,28 @@ type HistorySession struct {
 	TitleNonce      []byte     `json:"-"`
 	TitleCiphertext []byte     `json:"-"`
 	TitleUpdatedAt  *time.Time `json:"title_updated_at,omitempty"`
+	ProjectID       *uuid.UUID `json:"project_id,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+}
+
+// HistoryProject groups sessions. Its whole client document (name, colour,
+// default languages) is sealed; the store sees only ciphertext. Nonce,
+// Ciphertext and KeyVersion are empty for a tombstone.
+type HistoryProject struct {
+	ID         uuid.UUID
+	UserID     uuid.UUID
+	KeyVersion *int
+	Nonce      []byte
+	Ciphertext []byte
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	DeletedAt  *time.Time
+}
+
+// Live reports whether the project still carries its sealed document.
+func (p HistoryProject) Live() bool {
+	return p.DeletedAt == nil && p.KeyVersion != nil && len(p.Nonce) > 0 && len(p.Ciphertext) > 0
 }
 
 // Live reports whether the session is readable and accepts new turns.
@@ -104,10 +136,14 @@ func (p AppendHistoryTurnParams) Validate() error {
 // resurrected, and deleting clears stored ciphertext.
 // HistoryChange is one monotonically cursor-addressable owner history mutation.
 // Its payload is resolved from the tombstone-preserving history tables.
+//
+// SessionID is uuid.Nil for a project-only change; ProjectID is set for
+// project changes and for moving a session into a project.
 type HistoryChange struct {
 	Cursor    int64
 	SessionID uuid.UUID
 	TurnID    *uuid.UUID
+	ProjectID *uuid.UUID
 }
 
 type HistoryOperationParams struct {
@@ -116,6 +152,9 @@ type HistoryOperationParams struct {
 	Kind            string
 	SessionID       uuid.UUID
 	TurnID          *uuid.UUID
+	// ProjectID names the project for project.upsert and project.delete, and
+	// the destination for session.project (nil moves the session out).
+	ProjectID       *uuid.UUID
 	KeyVersion      int
 	Nonce           []byte
 	Ciphertext      []byte
@@ -135,7 +174,10 @@ type HistoryStore interface {
 	DeleteHistorySession(context.Context, uuid.UUID, uuid.UUID, time.Time) error
 	ApplyHistoryOperation(context.Context, HistoryOperationParams) (int64, error)
 	ListHistoryChanges(context.Context, uuid.UUID, int64, int) ([]HistoryChange, error)
-	HistorySessionIncludingDeleted(context.Context, uuid.UUID, uuid.UUID) (HistorySession, error)
-	HistoryTurnIncludingDeleted(context.Context, uuid.UUID, uuid.UUID) (EncryptedTurn, error)
+	// The IncludingDeleted reads load one user's records by id, tombstones
+	// included. An id that is unknown or belongs to someone else is absent.
+	HistorySessionsIncludingDeleted(ctx context.Context, user uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]HistorySession, error)
+	HistoryTurnsIncludingDeleted(ctx context.Context, user uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]EncryptedTurn, error)
+	HistoryProjectsIncludingDeleted(ctx context.Context, user uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]HistoryProject, error)
 	AdminHistory(context.Context, uuid.UUID, uuid.UUID) ([]HistorySession, []EncryptedTurn, error)
 }

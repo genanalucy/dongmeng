@@ -55,17 +55,28 @@ func (s *refreshStoreStub) RotateRefreshToken(_ context.Context, oldHash, newHas
 	if !ok {
 		return domain.RefreshToken{}, domain.RefreshToken{}, domain.ErrUnauthorized
 	}
-	if old.RevokedAt != nil {
+	var unused *domain.RefreshToken
+	if old.ReplacedByID != nil {
+		for _, token := range s.tokens {
+			if token.ID == *old.ReplacedByID && old.RetryableAt(now, token) {
+				unused = &token
+				break
+			}
+		}
+	}
+	if old.RevokedAt != nil && unused == nil {
 		for hash, token := range s.tokens {
 			if token.FamilyID == old.FamilyID {
-				revokedAt := now
-				token.RevokedAt = &revokedAt
+				if token.RevokedAt == nil {
+					revokedAt := now
+					token.RevokedAt = &revokedAt
+				}
 				s.tokens[hash] = token
 			}
 		}
 		return domain.RefreshToken{}, domain.RefreshToken{}, domain.ErrUnauthorized
 	}
-	if !old.ActiveAt(now) {
+	if unused == nil && !old.ActiveAt(now) {
 		return domain.RefreshToken{}, domain.RefreshToken{}, domain.ErrUnauthorized
 	}
 	next := domain.RefreshToken{
@@ -76,7 +87,12 @@ func (s *refreshStoreStub) RotateRefreshToken(_ context.Context, oldHash, newHas
 		ExpiresAt: expiresAt,
 	}
 	revokedAt := now
-	old.RevokedAt = &revokedAt
+	if unused != nil {
+		unused.RevokedAt = &revokedAt
+		s.tokens[string(unused.TokenHash)] = *unused
+	} else {
+		old.RevokedAt = &revokedAt
+	}
 	old.ReplacedByID = &next.ID
 	s.tokens[string(oldHash)] = old
 	s.tokens[string(newHash)] = next
@@ -117,12 +133,110 @@ func TestRefreshManagerIssueRotateAndRevoke(t *testing.T) {
 	if rotated.Plaintext == issued.Plaintext || rotated.Token.FamilyID != issued.Token.FamilyID || !SecretHashEqual(rotated.Token.TokenHash, HashSecret(rotated.Plaintext)) {
 		t.Fatalf("invalid rotated token: %+v", rotated.Token)
 	}
-	if _, err := manager.Rotate(ctx, issued.Plaintext, 30*24*time.Hour, now.Add(2*time.Hour)); !errors.Is(err, domain.ErrUnauthorized) {
+	// Within the window this would be a retry; see the test below.
+	reused := now.Add(time.Hour + domain.RefreshRetryWindow + time.Hour)
+	if _, err := manager.Rotate(ctx, issued.Plaintext, 30*24*time.Hour, reused); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("rotated token reuse error = %v", err)
 	}
-	if store.tokens[string(HashSecret(rotated.Plaintext))].ActiveAt(now.Add(2 * time.Hour)) {
+	if store.tokens[string(HashSecret(rotated.Plaintext))].ActiveAt(reused) {
 		t.Fatal("rotated token reuse did not revoke the family")
 	}
+}
+
+// The network can drop the answer after the server committed the rotation. The
+// app then only has the old token, and retrying must not sign the user out.
+func TestRefreshManagerRetriesALostAnswer(t *testing.T) {
+	ctx := context.Background()
+	const ttl = 30 * 24 * time.Hour
+	now := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	start := func(t *testing.T) (*refreshStoreStub, RefreshManager, RefreshIssue, RefreshIssue) {
+		t.Helper()
+		store := newRefreshStoreStub()
+		manager := RefreshManager{Store: store}
+		first, err := manager.Issue(ctx, uuid.New(), ttl, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lost, err := manager.Rotate(ctx, first.Plaintext, ttl, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store, manager, first, lost
+	}
+	active := func(store *refreshStoreStub, issue RefreshIssue, at time.Time) bool {
+		return store.tokens[string(HashSecret(issue.Plaintext))].ActiveAt(at)
+	}
+
+	t.Run("retry works, twice, and only the latest answer stays valid", func(t *testing.T) {
+		store, manager, first, lost := start(t)
+		second, err := manager.Rotate(ctx, first.Plaintext, ttl, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		third, err := manager.Rotate(ctx, first.Plaintext, ttl, now.Add(2*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(3 * time.Minute)
+		if active(store, lost, at) || active(store, second, at) || !active(store, third, at) {
+			t.Fatal("want exactly the latest replacement active")
+		}
+		if _, err := manager.Rotate(ctx, third.Plaintext, ttl, at); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("reopening the app hours later still works", func(t *testing.T) {
+		for _, later := range []time.Duration{5 * time.Hour, 24 * time.Hour} {
+			_, manager, first, _ := start(t)
+			if _, err := manager.Rotate(ctx, first.Plaintext, ttl, now.Add(later)); err != nil {
+				t.Fatalf("retry after %s = %v", later, err)
+			}
+		}
+	})
+	t.Run("the superseded answer is a replay", func(t *testing.T) {
+		store, manager, first, lost := start(t)
+		retried, err := manager.Rotate(ctx, first.Plaintext, ttl, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(2 * time.Minute)
+		if _, err := manager.Rotate(ctx, lost.Plaintext, ttl, at); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("superseded token error = %v", err)
+		}
+		if active(store, retried, at) {
+			t.Fatal("two holders of one lineage did not revoke the family")
+		}
+	})
+	t.Run("a used replacement ends the retry", func(t *testing.T) {
+		store, manager, first, received := start(t)
+		current, err := manager.Rotate(ctx, received.Plaintext, ttl, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(2 * time.Minute)
+		if _, err := manager.Rotate(ctx, first.Plaintext, ttl, at); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("replay error = %v", err)
+		}
+		if active(store, current, at) {
+			t.Fatal("replay did not revoke the family")
+		}
+	})
+	t.Run("signing out ends the retry", func(t *testing.T) {
+		_, manager, first, received := start(t)
+		if err := manager.Revoke(ctx, received.Plaintext, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.Rotate(ctx, first.Plaintext, ttl, now.Add(2*time.Minute)); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("retry after sign-out error = %v", err)
+		}
+	})
+	t.Run("too late", func(t *testing.T) {
+		_, manager, first, _ := start(t)
+		at := now.Add(domain.RefreshRetryWindow + time.Second)
+		if _, err := manager.Rotate(ctx, first.Plaintext, ttl, at); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("late retry error = %v", err)
+		}
+	})
 }
 
 func TestRefreshManagerRevokesCurrentToken(t *testing.T) {
@@ -168,7 +282,7 @@ func TestRefreshManagerFailsClosedOnInvalidRotationResult(t *testing.T) {
 		{name: "replacement link without revocation", mutate: func(old, _ *domain.RefreshToken) { old.RevokedAt = nil }},
 		{name: "replacement link mismatch", mutate: func(old, _ *domain.RefreshToken) { replacementID := uuid.New(); old.ReplacedByID = &replacementID }},
 		{name: "revocation time mismatch", mutate: func(old, _ *domain.RefreshToken) {
-			revokedAt := old.RevokedAt.Add(time.Second)
+			revokedAt := old.RevokedAt.Add(-domain.RefreshRetryWindow - time.Hour)
 			old.RevokedAt = &revokedAt
 		}},
 		{name: "user mismatch", mutate: func(_ *domain.RefreshToken, next *domain.RefreshToken) { next.UserID = uuid.New() }},

@@ -80,7 +80,7 @@ func TestPostgresBusinessLifecycle(t *testing.T) {
 
 	user, trial, err := db.Register(ctx, domain.RegisterParams{Username: "phoneuser_" + uuid.NewString()[:8], Phone: "+8613800138000", PasswordHash: hash, Now: now})
 	if err != nil {
-		t.Fatal("register fixture user")
+		t.Fatalf("register fixture user: %v", err)
 	}
 	userID = user.ID
 	if trial.UserID != user.ID || !trial.StartsAt.Equal(now) || !trial.ExpiresAt.Equal(now.Add(3*24*time.Hour)) {

@@ -48,7 +48,7 @@ type businessStore interface {
 type authService interface {
 	Register(context.Context, string, string, string, string, time.Time) (auth.RegistrationResult, error)
 	ActiveEntitlement(context.Context, uuid.UUID, time.Time) (domain.Entitlement, error)
-	CreateTranslationSession(context.Context, uuid.UUID, string, time.Time) (auth.TranslationGrant, error)
+	CreateTranslationSessionWithLanguages(context.Context, uuid.UUID, string, string, string, time.Time) (auth.TranslationGrant, error)
 	EndTranslationSession(context.Context, uuid.UUID, uuid.UUID, time.Time) error
 	RevokeTranslationSession(context.Context, uuid.UUID, uuid.UUID, time.Time) error
 }
@@ -74,6 +74,11 @@ type api struct {
 	registrationVerification *auth.EmailRegistrationService
 	captcha                  *auth.CaptchaService
 	historyCipher            *historycrypto.Cipher
+	apple                    appleIdentityVerifier
+	appStore                 *AppStoreOptions
+	recordings               *RecordingOptions
+	recordingMaxBytes        int64
+	recordingUserMaxBytes    int64
 	logger                   *slog.Logger
 	now                      func() time.Time
 }
@@ -125,7 +130,11 @@ func (a api) require(next http.Handler) http.Handler {
 		// next request instead of surviving until natural expiry. Tokens issued
 		// before the version column existed carry no claim and compare as 0.
 		state, err := a.store.UserAuthState(r.Context(), id)
-		if err != nil || !state.Enabled || state.AuthVersion != c.AuthVersion {
+		if err != nil {
+			credentialError(w, r, err)
+			return
+		}
+		if !state.Enabled || state.AuthVersion != c.AuthVersion {
 			unauthorized(w, r)
 			return
 		}
@@ -180,6 +189,16 @@ func decodeLimit(w http.ResponseWriter, r *http.Request, d any, limit int64) err
 }
 func inputError(w http.ResponseWriter, r *http.Request) {
 	writeError(w, r, http.StatusBadRequest, "invalid_request")
+}
+
+// credentialError answers 401 only when the credential itself was refused.
+// Clients drop the login on a 401, so a store outage must stay a 500.
+func credentialError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, domain.ErrUnauthorized) || errors.Is(err, domain.ErrInvalid) || errors.Is(err, domain.ErrNotFound) {
+		unauthorized(w, r)
+		return
+	}
+	writeError(w, r, http.StatusInternalServerError, "internal_error")
 }
 func domainError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
@@ -474,6 +493,7 @@ func (a api) writeRegistrationCreated(w http.ResponseWriter, r *http.Request, us
 		domainError(w, r, err)
 		return
 	}
+	a.recordDevice(r, user.ID, refresh.Token.FamilyID, a.now())
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"user": publicUser(user), "trial_entitlement": trial,
 		"access_token": access, "refresh_token": refresh.Plaintext, "token_type": "Bearer", "expires_in": 900,
@@ -675,6 +695,12 @@ func (a api) phoneVerification(w http.ResponseWriter, r *http.Request) {
 	writeError(w, r, http.StatusInternalServerError, "internal_error")
 }
 func (a api) issueTokens(w http.ResponseWriter, r *http.Request, u domain.User) {
+	a.issueTokensWith(w, r, u, nil)
+}
+
+// issueTokensWith issues the standard token pair and merges extra fields into
+// the response body (used by Sign in with Apple for "created").
+func (a api) issueTokensWith(w http.ResponseWriter, r *http.Request, u domain.User, extra map[string]any) {
 	now := a.now()
 	access, e := a.tokens.AccessTokenVersioned(u.ID, u.Role, u.AuthVersion, 15*time.Minute, now)
 	if e != nil {
@@ -686,7 +712,12 @@ func (a api) issueTokens(w http.ResponseWriter, r *http.Request, u domain.User) 
 		domainError(w, r, e)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"access_token": access, "refresh_token": refresh.Plaintext, "token_type": "Bearer", "expires_in": 900})
+	a.recordDevice(r, u.ID, refresh.Token.FamilyID, now)
+	body := map[string]any{"access_token": access, "refresh_token": refresh.Plaintext, "token_type": "Bearer", "expires_in": 900}
+	for key, value := range extra {
+		body[key] = value
+	}
+	writeJSON(w, 200, body)
 }
 func (a api) refresh(w http.ResponseWriter, r *http.Request) {
 	var x struct {
@@ -698,12 +729,12 @@ func (a api) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	issue, e := (auth.RefreshManager{Store: a.store}).Rotate(r.Context(), x.RefreshToken, 30*24*time.Hour, a.now())
 	if e != nil {
-		unauthorized(w, r)
+		credentialError(w, r, e)
 		return
 	}
 	u, e := a.store.UserByID(r.Context(), issue.Token.UserID)
 	if e != nil {
-		unauthorized(w, r)
+		credentialError(w, r, e)
 		return
 	}
 	access, e := a.tokens.AccessTokenVersioned(u.ID, u.Role, u.AuthVersion, 15*time.Minute, a.now())
@@ -711,6 +742,7 @@ func (a api) refresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 500, "internal_error")
 		return
 	}
+	a.recordDevice(r, u.ID, issue.Token.FamilyID, a.now())
 	writeJSON(w, 200, map[string]any{"access_token": access, "refresh_token": issue.Plaintext, "token_type": "Bearer", "expires_in": 900})
 }
 func (a api) logout(w http.ResponseWriter, r *http.Request) {
@@ -746,9 +778,68 @@ func (a api) devices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"devices": v})
 }
 
+// requestDevice reads the X-LiveTrans-* headers; ok is false without them.
+func requestDevice(r *http.Request) (domain.DeviceInfo, bool) {
+	return domain.ParseDeviceInfo(r.Header.Get(domain.HeaderInstallID), r.Header.Get(domain.HeaderPlatform),
+		r.Header.Get(domain.HeaderDeviceModel), r.Header.Get(domain.HeaderAppVersion), r.Header.Get(domain.HeaderVirtual))
+}
+
+// recordDevice links a freshly issued or rotated refresh token family to the
+// device named in the headers. Signing in never fails because of it: a client
+// without the headers, or a failed write, only leaves the device unlisted.
+func (a api) recordDevice(r *http.Request, user, family uuid.UUID, now time.Time) {
+	device, ok := requestDevice(r)
+	if !ok {
+		return
+	}
+	if err := a.store.RecordDevice(r.Context(), user, family, device, now); err != nil {
+		slog.WarnContext(r.Context(), "record device failed", "error", err)
+	}
+}
+
+// signOutDevice signs one of the caller's devices out remotely.
+func (a api) signOutDevice(w http.ResponseWriter, r *http.Request) {
+	p, _ := current(r)
+	device, err := uuid.Parse(chi.URLParam(r, "deviceID"))
+	if err != nil {
+		inputError(w, r)
+		return
+	}
+	if e := a.store.SignOutDevice(r.Context(), p.id, device, a.now()); e != nil {
+		domainError(w, r, e)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// signOutOtherDevices keeps the calling device (its refresh token and the
+// install id header) and signs out every other device.
+func (a api) signOutOtherDevices(w http.ResponseWriter, r *http.Request) {
+	var x struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	device, ok := requestDevice(r)
+	if decode(w, r, &x) != nil || !ok {
+		inputError(w, r)
+		return
+	}
+	token, err := domain.ParseRefreshToken(x.RefreshToken)
+	if err != nil {
+		inputError(w, r)
+		return
+	}
+	p, _ := current(r)
+	if e := a.store.SignOutOtherDevices(r.Context(), p.id, auth.HashSecret(token.String()), device.InstallID, a.now()); e != nil {
+		domainError(w, r, e)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 type accountEntitlementResponse struct {
 	Kind             string    `json:"kind,omitempty"`
 	StartsAt         time.Time `json:"starts_at,omitempty"`
+	PeriodStartsAt   time.Time `json:"period_starts_at,omitempty"`
 	ExpiresAt        time.Time `json:"expires_at,omitempty"`
 	Active           bool      `json:"active"`
 	RemainingSeconds int64     `json:"remaining_seconds"`
@@ -775,6 +866,10 @@ func (a api) accountOverview(w http.ResponseWriter, r *http.Request) {
 	if value.Entitlement != nil {
 		response.Entitlement.Kind = value.Entitlement.Kind
 		response.Entitlement.StartsAt = value.Entitlement.StartsAt
+		response.Entitlement.PeriodStartsAt = value.PeriodStartsAt
+		if response.Entitlement.PeriodStartsAt.IsZero() {
+			response.Entitlement.PeriodStartsAt = value.Entitlement.StartsAt
+		}
 		response.Entitlement.ExpiresAt = value.Entitlement.ExpiresAt
 		response.Entitlement.Active = value.Entitlement.ActiveAt(a.now())
 		if response.Entitlement.Active {
@@ -813,6 +908,136 @@ func (a api) accountUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"usage": items})
+}
+
+// accountUsageStats summarizes the caller's billed sessions per local day,
+// local start hour and language pair:
+// GET /api/v1/account/usage/stats?days=1..371[&tz=<IANA zone>][&end=YYYY-MM-DD].
+// tz defaults to UTC; end (a local date, not after today) defaults to today,
+// so a client pages back through weeks or months by moving end.
+func (a api) accountUsageStats(w http.ResponseWriter, r *http.Request) {
+	days, err := strconv.Atoi(r.URL.Query().Get("days"))
+	if err != nil || days < 1 || days > domain.MaxUsageStatsDays {
+		inputError(w, r)
+		return
+	}
+	location, err := usageTimeZone(r)
+	if err != nil {
+		inputError(w, r)
+		return
+	}
+	now := a.now()
+	end := now
+	if text := r.URL.Query().Get("end"); text != "" {
+		if end, err = usageDate(text, location, now); err != nil {
+			inputError(w, r)
+			return
+		}
+	}
+	// previous_days asks for the totals of the comparison window that ends the
+	// day before this one starts; both windows are read in one query.
+	previousDays := 0
+	if text := r.URL.Query().Get("previous_days"); text != "" {
+		if previousDays, err = strconv.Atoi(text); err != nil || previousDays < 1 || previousDays > domain.MaxUsageStatsDays {
+			inputError(w, r)
+			return
+		}
+	}
+	p, _ := current(r)
+	since, until, _ := domain.UsageStatsWindow(end, location, days)
+	from, previousEnd := since, time.Time{}
+	if previousDays > 0 {
+		previousEnd = since.In(location).AddDate(0, 0, -1)
+		from, _, _ = domain.UsageStatsWindow(previousEnd, location, previousDays)
+	}
+	sessions, err := a.store.ListUsageStatsSessions(r.Context(), p.id, from, until, domain.MaxUsageStatsSessions+1)
+	if err != nil {
+		domainError(w, r, err)
+		return
+	}
+	truncated := len(sessions) > domain.MaxUsageStatsSessions
+	if truncated {
+		sessions = sessions[:domain.MaxUsageStatsSessions]
+	}
+	stats := domain.SummarizeUsage(sessions, end, location, days, truncated)
+	if previousDays > 0 {
+		previous := domain.SummarizePreviousUsage(sessions, previousEnd, location, previousDays)
+		stats.Previous = &previous
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+// usageTimeZone reads the optional tz parameter; it defaults to UTC.
+func usageTimeZone(r *http.Request) (*time.Location, error) {
+	name := r.URL.Query().Get("tz")
+	if name == "" {
+		return time.UTC, nil
+	}
+	// "Local" would mean the server's zone, not the caller's.
+	if name == "Local" || len(name) > 64 {
+		return nil, domain.ErrInvalid
+	}
+	return time.LoadLocation(name)
+}
+
+// usageDate parses a local calendar date that is not after today.
+func usageDate(text string, location *time.Location, now time.Time) (time.Time, error) {
+	date, err := time.ParseInLocation(time.DateOnly, text, location)
+	local := now.In(location)
+	if err != nil || date.After(time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)) {
+		return time.Time{}, domain.ErrInvalid
+	}
+	return date, nil
+}
+
+// accountUsageSessions lists the caller's billed sessions between two local
+// dates, optionally for one language pair, newest first:
+// GET /api/v1/account/usage/sessions?from=YYYY-MM-DD&to=YYYY-MM-DD[&tz=][&source_language=&target_language=][&limit=1..500].
+// It backs the session times on a language pair's detail page.
+func (a api) accountUsageSessions(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	location, err := usageTimeZone(r)
+	if err != nil {
+		inputError(w, r)
+		return
+	}
+	now := a.now()
+	from, fromErr := usageDate(query.Get("from"), location, now)
+	to, toErr := usageDate(query.Get("to"), location, now)
+	// The range is compared in calendar days: across a daylight saving change
+	// a day is 23 or 25 hours, so counting hours let a 32-day range through.
+	if fromErr != nil || toErr != nil || to.Before(from) || !to.Before(from.AddDate(0, 0, domain.MaxUsageSessionsDays)) {
+		inputError(w, r)
+		return
+	}
+	source, target, err := domain.ParseSessionLanguages(query.Get("source_language"), query.Get("target_language"))
+	if err != nil {
+		inputError(w, r)
+		return
+	}
+	limit := 200
+	if text := query.Get("limit"); text != "" {
+		if limit, err = strconv.Atoi(text); err != nil || limit < 1 || limit > domain.MaxUsageSessionsLimit {
+			inputError(w, r)
+			return
+		}
+	}
+	p, _ := current(r)
+	sessions, err := a.store.ListUsageSessions(r.Context(), p.id, domain.UsageSessionsFilter{
+		Since: from, Until: to.AddDate(0, 0, 1), SourceLanguage: source, TargetLanguage: target, Limit: limit + 1,
+	})
+	if err != nil {
+		domainError(w, r, err)
+		return
+	}
+	truncated := len(sessions) > limit
+	if truncated {
+		sessions = sessions[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"time_zone": location.String(), "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly),
+		"sessions": sessions, "truncated": truncated,
+	})
 }
 
 func (a api) accountIdentityProfile(w http.ResponseWriter, r *http.Request) {
@@ -901,6 +1126,7 @@ func (a api) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		domainError(w, r, err)
 		return
 	}
+	a.wakeRecordingCleaner()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -936,14 +1162,24 @@ func (a api) redeem(w http.ResponseWriter, r *http.Request) {
 }
 func (a api) session(w http.ResponseWriter, r *http.Request) {
 	var x struct {
-		InstallID string `json:"install_id"`
+		InstallID      string `json:"install_id"`
+		SourceLanguage string `json:"source_language"`
+		TargetLanguage string `json:"target_language"`
 	}
 	if decode(w, r, &x) != nil {
 		inputError(w, r)
 		return
 	}
+	// The language pair only feeds the usage statistics: a pair this server
+	// does not accept is dropped instead of refusing the translation session.
+	source, target, err := domain.ParseSessionLanguages(x.SourceLanguage, x.TargetLanguage)
+	if err != nil {
+		source, target = "", ""
+	}
 	p, _ := current(r)
-	v, e := a.authorizer.CreateTranslationSession(r.Context(), p.id, x.InstallID, a.now())
+	// The pair is written with the session in one insert, not as a second
+	// write after it.
+	v, e := a.authorizer.CreateTranslationSessionWithLanguages(r.Context(), p.id, x.InstallID, source, target, a.now())
 	if e != nil {
 		domainError(w, r, e)
 		return

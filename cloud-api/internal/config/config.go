@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/dngmeng/cloud-api/internal/historycrypto"
+	"github.com/dngmeng/cloud-api/internal/recordings"
+	"github.com/dngmeng/cloud-api/internal/speechlang"
 )
 
 const (
@@ -31,6 +33,10 @@ const (
 	defaultSMTPPort           = 25
 	defaultSMTPConnectTimeout = 5 * time.Second
 	defaultSMTPSendTimeout    = 10 * time.Second
+	// The app records about 14 MB per hour: 7 hours per recording and roughly
+	// 150 hours per user.
+	defaultRecordingsMaxBytes     = int64(100 << 20)
+	defaultRecordingsUserMaxBytes = int64(2 << 30)
 )
 
 // Config contains all runtime settings. Secret values must never be logged.
@@ -70,7 +76,29 @@ type Config struct {
 	HistoryEnabled    bool
 	HistoryRootKey    []byte
 	HistoryKeyVersion int
-	AppUpdate         AppUpdate
+	// Optional cloud copies of recordings, stored encrypted under the history
+	// key in RecordingsDir. Off by default: audio normally stays on the phone.
+	RecordingsEnabled      bool
+	RecordingsDir          string
+	RecordingsMaxBytes     int64
+	RecordingsUserMaxBytes int64
+	AppUpdate              AppUpdate
+	// AppleSignInAudiences lists the iOS bundle identifiers accepted as the
+	// audience of Sign in with Apple identity tokens (APPLE_SIGN_IN_AUDIENCES,
+	// comma separated). Empty disables POST /api/v1/auth/apple.
+	AppleSignInAudiences []string
+	// App Store purchases. APP_STORE_PRODUCTS maps product IDs to plans
+	// ("com.livetrans.pro.monthly=pro,..."); empty disables purchases.
+	// APP_STORE_BUNDLE_IDS defaults to APPLE_SIGN_IN_AUDIENCES and
+	// APP_STORE_ENVIRONMENTS to "Production" (add "Sandbox" for TestFlight).
+	AppStoreProducts     map[string]string
+	AppStoreBundleIDs    []string
+	AppStoreEnvironments []string
+	// SpeechLanguages is published at GET /api/v1/languages. It is parsed
+	// from LIVETRANS_SPEECH_LANGUAGES by the same speechlang parser the Agent
+	// uses for its start whitelist; the zero value means the zh, en, fr, vi
+	// default.
+	SpeechLanguages speechlang.List
 }
 
 // AppUpdate is public OTA metadata. It is disabled unless every required field
@@ -116,6 +144,9 @@ func Load() (Config, error) {
 		Address:                          envOrDefault("CLOUD_API_ADDR", defaultAddress),
 		DatabaseURL:                      strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		AllowedOrigins:                   splitCSV(os.Getenv("CORS_ALLOWED_ORIGINS")),
+		AppleSignInAudiences:             splitCSV(os.Getenv("APPLE_SIGN_IN_AUDIENCES")),
+		AppStoreBundleIDs:                splitCSV(os.Getenv("APP_STORE_BUNDLE_IDS")),
+		AppStoreEnvironments:             splitCSV(os.Getenv("APP_STORE_ENVIRONMENTS")),
 		DatabaseTimeout:                  defaultDatabaseTimeout,
 		ShutdownTimeout:                  defaultShutdownTimeout,
 		ReadTimeout:                      defaultReadTimeout,
@@ -145,6 +176,11 @@ func Load() (Config, error) {
 			ReleaseNotes: strings.TrimSpace(os.Getenv("APP_UPDATE_RELEASE_NOTES")),
 		},
 	}
+	speechLanguages, err := speechlang.FromEnv(os.Getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SpeechLanguages = speechLanguages
 	historyRootKey, err := base64StdEnv("HISTORY_ROOT_KEY")
 	if err != nil {
 		return Config{}, err
@@ -178,10 +214,29 @@ func Load() (Config, error) {
 	if cfg.EmailVerificationEnabled, err = boolEnv("EMAIL_VERIFICATION_ENABLED", false); err != nil {
 		return Config{}, err
 	}
+	if cfg.AppStoreProducts, err = appStoreProductsEnv(os.Getenv("APP_STORE_PRODUCTS")); err != nil {
+		return Config{}, err
+	}
+	if len(cfg.AppStoreBundleIDs) == 0 {
+		cfg.AppStoreBundleIDs = cfg.AppleSignInAudiences
+	}
+	if len(cfg.AppStoreEnvironments) == 0 {
+		cfg.AppStoreEnvironments = []string{"Production"}
+	}
 	if cfg.HistoryEnabled, err = boolEnv("HISTORY_ENABLED", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.HistoryKeyVersion, err = intEnv("HISTORY_KEY_VERSION", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecordingsEnabled, err = boolEnv("RECORDINGS_ENABLED", false); err != nil {
+		return Config{}, err
+	}
+	cfg.RecordingsDir = strings.TrimSpace(os.Getenv("RECORDINGS_DIR"))
+	if cfg.RecordingsMaxBytes, err = int64Env("RECORDINGS_MAX_BYTES", defaultRecordingsMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecordingsUserMaxBytes, err = int64Env("RECORDINGS_USER_MAX_BYTES", defaultRecordingsUserMaxBytes); err != nil {
 		return Config{}, err
 	}
 	if cfg.AppUpdate.VersionCode, err = intEnv("APP_UPDATE_VERSION_CODE", 0); err != nil {
@@ -309,6 +364,19 @@ func (c Config) Validate() error {
 			problems = append(problems, "HISTORY_KEY_VERSION must be a positive integer")
 		}
 	}
+	// Recordings fail closed the same way: they reuse the history cipher and
+	// need a directory that exists and accepts files before anything is served.
+	if c.RecordingsEnabled {
+		if !c.HistoryEnabled {
+			problems = append(problems, "RECORDINGS_ENABLED requires HISTORY_ENABLED")
+		}
+		if err := recordings.ValidateDirectory(c.RecordingsDir); err != nil {
+			problems = append(problems, "RECORDINGS_DIR must be the absolute path of an existing writable directory")
+		}
+		if c.RecordingsMaxBytes < 1 || c.RecordingsUserMaxBytes < c.RecordingsMaxBytes {
+			problems = append(problems, "RECORDINGS_MAX_BYTES must be positive and not exceed RECORDINGS_USER_MAX_BYTES")
+		}
+	}
 
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
@@ -380,6 +448,21 @@ func envOrDefault(name, fallback string) string {
 	return fallback
 }
 
+// appStoreProductsEnv parses "productID=plan,productID=plan" where plan is
+// "pro" or "max". Any malformed entry stops startup.
+func appStoreProductsEnv(value string) (map[string]string, error) {
+	products := make(map[string]string)
+	for _, item := range splitCSV(value) {
+		productID, plan, ok := strings.Cut(item, "=")
+		productID, plan = strings.TrimSpace(productID), strings.TrimSpace(plan)
+		if !ok || productID == "" || len(productID) > 128 || (plan != "pro" && plan != "max") {
+			return nil, errors.New("APP_STORE_PRODUCTS entries must be productID=pro or productID=max")
+		}
+		products[productID] = plan
+	}
+	return products, nil
+}
+
 func splitCSV(value string) []string {
 	seen := make(map[string]struct{})
 	var values []string
@@ -439,6 +522,18 @@ func intEnv(name string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	return parsed, nil
+}
+
+func int64Env(name string, fallback int64) (int64, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
 	}

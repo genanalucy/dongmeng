@@ -181,6 +181,19 @@ func TestAccountSelfDeletionStoreLifecycle(t *testing.T) {
 	if _, err := db.AppendHistoryTurn(ctx, historyTurnParams(liveHistory.ID, victim, now.Add(-50*time.Second))); err != nil {
 		t.Fatal(err)
 	}
+	// A title and a project document are sealed content too.
+	projectID := uuid.New()
+	sealed := []byte("ciphertext-with-at-least-16-bytes")
+	for _, operation := range []domain.HistoryOperationParams{
+		{Kind: domain.HistoryTitlePatch, SessionID: liveHistory.ID, TitleNonce: bytes12(), TitleCiphertext: sealed},
+		{Kind: domain.HistoryProjectUpsert, ProjectID: &projectID, Nonce: bytes12(), Ciphertext: sealed},
+		{Kind: domain.HistorySessionMove, SessionID: liveHistory.ID, ProjectID: &projectID},
+	} {
+		operation.OperationID, operation.UserID, operation.KeyVersion, operation.Now = uuid.New(), victim, 1, now.Add(-40*time.Second)
+		if _, err := db.ApplyHistoryOperation(ctx, operation); err != nil {
+			t.Fatalf("%s: %v", operation.Kind, err)
+		}
+	}
 	oldHistory, err := db.CreateHistorySession(ctx, historySessionParams(victim, now.Add(-2*time.Minute)))
 	if err != nil {
 		t.Fatal(err)
@@ -316,12 +329,22 @@ func TestAccountSelfDeletionStoreLifecycle(t *testing.T) {
 	if cleared := clearTurnBodies(t, ctx, raw, liveHistory.ID); cleared != 1 {
 		t.Fatalf("live history bodies after deletion = %d cleared", cleared)
 	}
+	var sealedLeft int
+	if err := raw.QueryRow(ctx, `SELECT (SELECT count(*) FROM history_sessions WHERE user_id=$1 AND (title_ciphertext IS NOT NULL OR project_id IS NOT NULL)) + (SELECT count(*) FROM history_projects WHERE user_id=$1 AND (ciphertext IS NOT NULL OR deleted_at IS NULL))`, victim).Scan(&sealedLeft); err != nil || sealedLeft != 0 {
+		t.Fatalf("titles or projects survived deletion: %d (%v)", sealedLeft, err)
+	}
 	var liveTombstone, priorRead *time.Time
 	if err := raw.QueryRow(ctx, `SELECT deleted_at FROM history_sessions WHERE id=$1`, liveHistory.ID).Scan(&liveTombstone); err != nil || liveTombstone == nil || !liveTombstone.Equal(deletedAt) {
 		t.Fatalf("live history session tombstone = %v (%v)", liveTombstone, err)
 	}
 	if err := raw.QueryRow(ctx, `SELECT deleted_at FROM history_sessions WHERE id=$1`, oldHistory.ID).Scan(&priorRead); err != nil || priorRead == nil || !priorRead.Equal(priorTombstone) {
 		t.Fatalf("prior history tombstone was rewritten: %v (%v)", priorRead, err)
+	}
+
+	// A push that was authorized before the deletion cannot write afterwards.
+	lateSession, lateTurn := uuid.New(), uuid.New()
+	if _, err := db.ApplyHistoryOperation(ctx, domain.HistoryOperationParams{OperationID: uuid.New(), UserID: victim, Kind: domain.HistoryTurnUpsert, SessionID: lateSession, TurnID: &lateTurn, KeyVersion: 1, Nonce: bytes12(), Ciphertext: sealed, Now: deletedAt.Add(time.Second)}); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("history write after deletion error = %v", err)
 	}
 
 	// Append-only audit history and redemption FK integrity are preserved.

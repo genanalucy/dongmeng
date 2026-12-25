@@ -89,6 +89,13 @@ func (a api) agentSessionAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, agentAuthorizeResponse{Active: true})
 		return
 	}
+	if errors.Is(err, domain.ErrStoreUnavailable) {
+		// Non-200 makes the Agent treat Cloud as unreachable (bounded
+		// tolerance, then fail closed) rather than as a final denial.
+		w.Header().Set("Retry-After", "1")
+		writeError(w, r, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
 	var terminated domain.TerminatedTranslationSessionError
 	if errors.As(err, &terminated) && domain.SafeTranslationTerminationReason(terminated.Reason) {
 		writeJSON(w, http.StatusOK, agentAuthorizeResponse{Active: false, Reason: string(terminated.Reason)})

@@ -219,6 +219,16 @@ func (s AuthorizationService) RevokeEntitlement(ctx context.Context, userID, ent
 }
 
 func (s AuthorizationService) CreateTranslationSession(ctx context.Context, userID uuid.UUID, installID string, now time.Time) (TranslationGrant, error) {
+	return s.CreateTranslationSessionWithLanguages(ctx, userID, installID, "", "", now)
+}
+
+// CreateTranslationSessionWithLanguages is CreateTranslationSession that also
+// stores the session's language pair in the same insert. The caller validates
+// the pair (domain.ParseSessionLanguages); both empty means none was given.
+func (s AuthorizationService) CreateTranslationSessionWithLanguages(ctx context.Context, userID uuid.UUID, installID, source, target string, now time.Time) (TranslationGrant, error) {
+	if (source == "") != (target == "") {
+		return TranslationGrant{}, fmt.Errorf("%w: half a session language pair", domain.ErrInvalid)
+	}
 	if s.Store == nil || userID == uuid.Nil || !validInstallID(installID) || now.IsZero() {
 		return TranslationGrant{}, fmt.Errorf("%w: invalid translation session arguments", domain.ErrInvalid)
 	}
@@ -243,12 +253,14 @@ func (s AuthorizationService) CreateTranslationSession(ctx context.Context, user
 		return TranslationGrant{}, fmt.Errorf("%w: invalid generated session identifiers", domain.ErrInvalid)
 	}
 	session := domain.TranslationSession{
-		ID:            sessionID,
-		UserID:        userID,
-		EntitlementID: entitlement.ID,
-		InstallID:     installID,
-		JTI:           jti,
-		ExpiresAt:     expiresAt,
+		ID:             sessionID,
+		UserID:         userID,
+		EntitlementID:  entitlement.ID,
+		InstallID:      installID,
+		JTI:            jti,
+		ExpiresAt:      expiresAt,
+		SourceLanguage: source,
+		TargetLanguage: target,
 	}
 	token, err := s.Tokens.TranslationTokenForInstall(session.ID, session.EntitlementID, session.UserID, session.JTI, installID, expiresAt.Sub(now), now)
 	if err != nil {
@@ -277,10 +289,16 @@ func (s AuthorizationService) AuthorizeTranslationSession(ctx context.Context, t
 		return Claims{}, domain.ErrUnauthorized
 	}
 	state, err := store.TranslationSessionState(ctx, userID, sessionID, entitlementID, jti, now.UTC())
-	if err != nil {
-		// Store failures stay fail-closed and generic: they carry no identity
-		// match, so no terminal reason may be attached.
+	if errors.Is(err, domain.ErrUnauthorized) {
 		return Claims{}, domain.ErrUnauthorized
+	}
+	if err != nil {
+		// A store failure is not a verdict on the session. Report it as
+		// unavailable so the Agent applies its unreachable-Cloud tolerance
+		// instead of ending every live translation on one database blip.
+		// It still carries no identity match and no terminal reason, and the
+		// Agent fails closed once its tolerance runs out.
+		return Claims{}, fmt.Errorf("%w: translation session state", domain.ErrStoreUnavailable)
 	}
 	if state.Active {
 		return claims, nil
