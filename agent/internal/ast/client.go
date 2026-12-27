@@ -70,6 +70,9 @@ type Event struct {
 	SegmentID      int64  `json:"segmentId,omitempty"`
 	TargetLanguage string `json:"targetLanguage,omitempty"`
 	Binary         []byte `json:"-"`
+	// ReplyID groups the text and the voice of one translated sentence, when
+	// the provider names it. It stays inside the agent.
+	ReplyID        string `json:"-"`
 	UpstreamStatus int32  `json:"-"`
 	CompletionID   string `json:"completionId,omitempty"`
 	SourceText     string `json:"sourceText,omitempty"`

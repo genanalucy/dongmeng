@@ -217,6 +217,14 @@ type qwenEvent struct {
 	} `json:"response"`
 }
 
+// replyID names the sentence a text or audio piece belongs to.
+func (e qwenEvent) replyID() string {
+	if e.ItemID != "" {
+		return e.ItemID
+	}
+	return e.ResponseID
+}
+
 func (s *qwenSession) readLoop() {
 	defer s.Close()
 	var completions qwenCompletionCollector
@@ -234,14 +242,14 @@ func (s *qwenSession) readLoop() {
 		}
 		switch e.Type {
 		case "conversation.item.input_audio_transcription.delta":
-			if !s.accumulate(s.source, e.ItemID, e.Delta, "source_partial") {
+			if !s.accumulate(s.source, e.ItemID, e.Delta, "source_partial", "") {
 				return
 			}
 		case "conversation.item.input_audio_transcription.completed":
-			s.emit("source_final", e.Transcript)
+			s.emit("source_final", e.Transcript, "")
 			delete(s.source, e.ItemID)
 		case "response.audio_transcript.delta", "response.text.delta":
-			if !s.accumulate(s.translation, e.ItemID, e.Delta, "translation_partial") {
+			if !s.accumulate(s.translation, e.ItemID, e.Delta, "translation_partial", e.replyID()) {
 				return
 			}
 		case "response.audio_transcript.done", "response.text.done":
@@ -252,7 +260,7 @@ func (s *qwenSession) readLoop() {
 			if text == "" {
 				text = s.translation[e.ItemID]
 			}
-			s.emit("translation_final", text)
+			s.emit("translation_final", text, e.replyID())
 			delete(s.translation, e.ItemID)
 		case "response.audio.delta":
 			raw, err := base64.StdEncoding.DecodeString(e.Delta)
@@ -263,7 +271,7 @@ func (s *qwenSession) readLoop() {
 			s.audioInProgress = true
 			pcm := s.resampler.offer(raw)
 			if len(pcm) > 0 {
-				s.sink.Emit(Event{Type: "tts_audio", Binary: pcm})
+				s.sink.Emit(Event{Type: "tts_audio", Binary: pcm, ReplyID: e.replyID()})
 			}
 		case "response.audio.done":
 			if len(s.resampler.tail)%2 != 0 {
@@ -294,18 +302,18 @@ func (s *qwenSession) readLoop() {
 		}
 	}
 }
-func (s *qwenSession) accumulate(store map[string]string, id, delta, kind string) bool {
+func (s *qwenSession) accumulate(store map[string]string, id, delta, kind, replyID string) bool {
 	if id == "" || len(store) > 128 || len(store[id])+len(delta) > 128*1024 {
 		s.terminal(Event{Type: "error", Code: "QWEN_EVENT_LIMIT", Message: "translation event exceeded safe bounds"})
 		return false
 	}
 	store[id] += delta
-	s.emit(kind, store[id])
+	s.emit(kind, store[id], replyID)
 	return true
 }
-func (s *qwenSession) emit(kind, text string) {
+func (s *qwenSession) emit(kind, text, replyID string) {
 	if strings.TrimSpace(text) != "" {
-		s.sink.Emit(Event{Type: kind, Message: text})
+		s.sink.Emit(Event{Type: kind, Message: text, ReplyID: replyID})
 	}
 }
 

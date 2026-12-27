@@ -235,8 +235,8 @@ func TestQwenReadLoopPreservesLegacyEventsAndEmitsCompletedTurn(t *testing.T) {
 	want := []Event{
 		{Type: "source_partial", Message: "你好"},
 		{Type: "source_final", Message: "你好。"},
-		{Type: "translation_partial", Message: "Bonjour"},
-		{Type: "translation_final", Message: "Bonjour."},
+		{Type: "translation_partial", Message: "Bonjour", ReplyID: "translation"},
+		{Type: "translation_final", Message: "Bonjour.", ReplyID: "translation"},
 		{Type: "tts_audio", Binary: resample24kTo16k(pcm)},
 		{Type: "turn_completed", CompletionID: "source", SourceText: "你好。", TranslatedText: "Bonjour."},
 		{Type: "finished"},

@@ -98,20 +98,21 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	agent := server.New(server.Options{
+		ASTClient: ast.NewRoutingClient(astClient, cfg),
+		Origins:   allowedOrigins(os.Getenv("TRANSLATOR_AGENT_EXTRA_ORIGINS")),
+		Logger:    logger, SessionVerifier: sessionVerifier,
+		CloudAuthorizer:    cloudAuthorizer,
+		SupportedLanguages: speechLanguages,
+		Governance: server.GovernanceTimings{
+			Interval:  sessionAuthConfig.ReauthInterval,
+			Timeout:   sessionAuthConfig.ReauthTimeout,
+			Tolerance: sessionAuthConfig.ReauthTolerance,
+		},
+	})
 	httpServer := &http.Server{
-		Addr: server.DefaultAddress,
-		Handler: server.New(server.Options{
-			ASTClient: ast.NewRoutingClient(astClient, cfg),
-			Origins:   allowedOrigins(os.Getenv("TRANSLATOR_AGENT_EXTRA_ORIGINS")),
-			Logger:    logger, SessionVerifier: sessionVerifier,
-			CloudAuthorizer:    cloudAuthorizer,
-			SupportedLanguages: speechLanguages,
-			Governance: server.GovernanceTimings{
-				Interval:  sessionAuthConfig.ReauthInterval,
-				Timeout:   sessionAuthConfig.ReauthTimeout,
-				Tolerance: sessionAuthConfig.ReauthTolerance,
-			},
-		}).Handler(),
+		Addr:              server.DefaultAddress,
+		Handler:           agent.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -135,9 +136,18 @@ func main() {
 	defer stop()
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// A second signal stops the process at once.
+		stop()
+		logger.Info("agent stopping", "event", "draining")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), server.DrainLimit)
 		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		// Shutdown closes the port but does not know about running
+		// translations: those are WebSockets, which Drain waits for.
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- httpServer.Shutdown(shutdownCtx) }()
+		running, clean := agent.Drain(shutdownCtx, server.DrainGrace)
+		logger.Info("agent stopped", "event", "drained", "translations", running, "all_finished", clean)
+		if err := <-shutdown; err != nil {
 			logger.Error("agent shutdown failed", "error_code", "SHUTDOWN_FAILED")
 			os.Exit(1)
 		}

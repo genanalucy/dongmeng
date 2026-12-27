@@ -118,6 +118,7 @@ type Server struct {
 	governance      GovernanceTimings
 	registry        *connectionRegistry
 	languages       speechlang.List
+	drain           *drainState
 }
 
 func New(opts Options) *Server {
@@ -141,7 +142,7 @@ func New(opts Options) *Server {
 		astClient: client, origins: origins, logger: logger,
 		sessionVerifier: opts.SessionVerifier, cloudAuthorizer: opts.CloudAuthorizer,
 		governance: normalizeGovernance(opts.Governance), registry: newConnectionRegistry(),
-		languages: languages,
+		languages: languages, drain: newDrainState(),
 	}
 }
 
@@ -200,6 +201,13 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request) {
 		acceptOptions.Subprotocols = []string{SessionSubprotocol}
 	}
 
+	if !s.drain.admit() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "service is restarting", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.drain.release()
+
 	conn, err := websocket.Accept(w, r, acceptOptions)
 	if err != nil {
 		return
@@ -248,6 +256,8 @@ type browserEvent struct {
 type outgoingMessage struct {
 	event  *browserEvent
 	binary []byte
+	// flushed is closed once everything queued before it was written.
+	flushed chan struct{}
 }
 
 type connectionStart struct {
@@ -410,6 +420,10 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			if governanceTerminal.Load() {
 				return
 			}
+			if message.flushed != nil {
+				close(message.flushed)
+				continue
+			}
 			if err := writeMessage(message); err != nil {
 				cancel()
 				return
@@ -455,6 +469,18 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		return emitMessage(outgoingMessage{event: &event})
 	}
 
+	// terminate writes the last event synchronously before cancelling:
+	// cancelling unblocks the blocked reader and coder/websocket then closes
+	// the socket immediately, which would race the background writer flush
+	// and drop the code the client must act on.
+	terminate := func(sessionID, direction, event, code, message string) {
+		if governanceTerminal.CompareAndSwap(false, true) {
+			s.logError(sessionID, direction, event, code, "")
+			_ = writeMessage(outgoingMessage{event: &browserEvent{Type: "error", Code: code, Message: message}})
+			cancel()
+		}
+	}
+
 	start, err := readStart(ctx, conn, s.sessionVerifier != nil, s.languages)
 	if err != nil {
 		s.logError("", "", "start_rejected", errorCode(err), "")
@@ -490,28 +516,52 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		var handle *registeredConnection
 		handle = s.registry.register(connectionRegistryKey(claims), cancel)
 		defer s.registry.unregister(handle)
-		terminate := func(code, message string) {
-			if governanceTerminal.CompareAndSwap(false, true) {
-				s.logError(claims.SessionID, direction, "session_governance_terminated", code, "")
-				// Write the terminal event synchronously before cancelling:
-				// cancelling unblocks the blocked reader and coder/websocket then
-				// closes the socket immediately, which would race the background
-				// writer flush and drop the code the client must act on.
-				_ = writeMessage(outgoingMessage{event: &browserEvent{Type: "error", Code: code, Message: message}})
-				cancel()
-			}
-		}
-		go s.governSession(ctx, sessionToken, meter, terminate)
+		go s.governSession(ctx, sessionToken, meter, func(code, message string) {
+			terminate(claims.SessionID, direction, "session_governance_terminated", code, message)
+		})
 		// Runs after the audio worker stopped, and in the background so the
 		// socket closes without waiting for the Cloud.
-		defer func() { go s.reportRemainingAudio(sessionToken, meter) }()
+		defer func() {
+			s.drain.hold()
+			go func() {
+				defer s.drain.release()
+				s.reportRemainingAudio(sessionToken, meter)
+			}()
+		}()
 	}
 	s.logError(start.SessionID, direction, "start_received", "", "")
+	startedAt := time.Now()
+	if closed(s.drain.windUp) {
+		emit(browserEvent{Type: "error", Code: restartingCode, Message: restartingMessage})
+		return
+	}
+	go func() {
+		select {
+		case <-s.drain.cutOff:
+			terminate(start.SessionID, direction, "restart_cut_off", restartingCode, restartingMessage)
+		case <-ctx.Done():
+		}
+	}()
+	logTiming := func(attrs ...any) {
+		s.logger.Info("agent event", append([]any{"session", start.SessionID, "direction", direction, "event", "translation_timing"}, attrs...)...)
+	}
+	timing := newTurnTiming(logTiming)
+	defer timing.end()
 
+	// serverFinished means that a restart ended the audio, not the client.
+	// Then the provider's "finished" is only true for the client when it had
+	// said everything anyway.
+	var serverFinished, clientFinished, audioDropped atomic.Bool
+	upstreamDone := make(chan struct{})
 	var upstreamMu sync.Mutex
 	upstreamTerminal := false
+	endUpstream := func() {
+		upstreamTerminal = true
+		close(upstreamDone)
+	}
 	sink := &eventSink{emit: func(event ast.Event) {
 		s.logASTEvent(start.SessionID, direction, event)
+		timing.observe(event, time.Now())
 		upstreamMu.Lock()
 		defer upstreamMu.Unlock()
 		if upstreamTerminal {
@@ -523,7 +573,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			return
 		case "tts_audio":
 			if len(event.Binary) == 0 || len(event.Binary)%2 != 0 {
-				upstreamTerminal = true
+				endUpstream()
 				emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned invalid PCM"})
 				return
 			}
@@ -537,7 +587,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			emitMessage(outgoingMessage{binary: append([]byte(nil), event.Binary...)})
 		case "detected_language":
-			upstreamTerminal = true
+			endUpstream()
 			emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
 			return
 		case "source_partial", "source_final", "translation_partial", "translation_final":
@@ -550,13 +600,17 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				emit(browserEvent{Type: event.Type, CompletionID: event.CompletionID, SourceText: event.SourceText, TranslatedText: event.TranslatedText})
 			}
 		case "finished":
-			upstreamTerminal = true
+			endUpstream()
+			if serverFinished.Load() && (audioDropped.Load() || !clientFinished.Load()) {
+				emit(browserEvent{Type: "error", Code: restartingCode, Message: restartingMessage})
+				return
+			}
 			emit(browserEvent{Type: "finished"})
 		case "error":
-			upstreamTerminal = true
+			endUpstream()
 			emit(browserEvent{Type: "error", Code: event.Code, Message: event.Message, LogID: event.LogID})
 		default:
-			upstreamTerminal = true
+			endUpstream()
 			emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
 		}
 	}}
@@ -577,27 +631,79 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		return
 	}
 	defer func() { _ = astSession.Close() }()
+	logTiming("start_to_ready_ms", time.Since(startedAt).Milliseconds())
 
 	if !emit(browserEvent{Type: "ready"}) {
 		return
 	}
+	// Usually the app hangs up. A restart cannot wait for that.
+	go func() {
+		for _, signal := range []<-chan struct{}{upstreamDone, s.drain.draining} {
+			select {
+			case <-signal:
+			case <-ctx.Done():
+				return
+			}
+		}
+		flushed := make(chan struct{})
+		if !sendMessage(outgoingMessage{flushed: flushed}) {
+			return
+		}
+		select {
+		case <-flushed:
+			_ = conn.Close(websocket.StatusServiceRestart, "")
+		case <-ctx.Done():
+		}
+	}()
 	sink.activate()
 	queue := make(chan []byte, QueueCapacity)
 	workerDone := make(chan struct{})
+	var windingUp atomic.Bool
+	sendAudio := func(pcm []byte) bool {
+		if err := astSession.SendAudio(ctx, pcm); err != nil {
+			// A governance cancellation is not an upstream failure; stay
+			// silent so the safe termination code survives.
+			if ctx.Err() == nil {
+				s.logError(start.SessionID, direction, "audio_send_failed", "VOLCENGINE_SESSION_FAILED", "")
+				emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
+				cancel()
+			}
+			return false
+		}
+		meter.frames.Add(1)
+		return true
+	}
 	go func() {
 		defer close(workerDone)
-		for pcm := range queue {
-			if err := astSession.SendAudio(ctx, pcm); err != nil {
-				// A governance cancellation is not an upstream failure; stay
-				// silent so the safe termination code survives.
-				if ctx.Err() == nil {
-					s.logError(start.SessionID, direction, "audio_send_failed", "VOLCENGINE_SESSION_FAILED", "")
-					emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
-					cancel()
+		windUp := s.drain.windUp
+		for {
+			select {
+			case pcm, open := <-queue:
+				if !open || !sendAudio(pcm) {
+					return
 				}
-				return
+				continue
+			case <-windUp:
 			}
-			meter.frames.Add(1)
+			// Translate what was already said, then end the sentence. The
+			// client keeps the audio that arrives from here on.
+			windingUp.Store(true)
+			for waiting := true; waiting; {
+				select {
+				case pcm, open := <-queue:
+					if !open || !sendAudio(pcm) {
+						return
+					}
+				default:
+					waiting = false
+				}
+			}
+			serverFinished.Store(true)
+			s.logError(start.SessionID, direction, "restart_wind_up", "", "")
+			if err := astSession.Finish(ctx); err != nil && ctx.Err() == nil {
+				terminate(start.SessionID, direction, "finish_failed", restartingCode, restartingMessage)
+			}
+			return
 		}
 	}()
 	queueClosed := false
@@ -621,6 +727,10 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				emit(browserEvent{Type: "error", Code: "INVALID_PCM_FRAME", Message: "audio frame must be exactly 2560 bytes"})
 				return
 			}
+			if windingUp.Load() {
+				audioDropped.Store(true)
+				continue
+			}
 			select {
 			case queue <- payload:
 				continue
@@ -632,6 +742,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			select {
 			case queue <- payload:
 				full.Stop()
+			case <-workerDone:
+				full.Stop()
+				audioDropped.Store(true)
 			case <-ctx.Done():
 				full.Stop()
 				return
@@ -650,9 +763,17 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				continue
 			}
 			finished = true
+			timing.finished(time.Now())
 			close(queue)
 			<-workerDone
 			queueClosed = true
+			if serverFinished.Load() {
+				if len(queue) > 0 {
+					audioDropped.Store(true)
+				}
+				clientFinished.Store(true)
+				continue
+			}
 			if err := astSession.Finish(ctx); err != nil {
 				s.logError(start.SessionID, direction, "finish_failed", "VOLCENGINE_SESSION_FAILED", "")
 				emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
