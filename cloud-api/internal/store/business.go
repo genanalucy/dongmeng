@@ -622,6 +622,10 @@ func (p *Postgres) AccountOverview(ctx context.Context, user uuid.UUID, now time
 	}
 	if current, ok := domain.CurrentEntitlement(periods, now); ok {
 		overview.Entitlement, overview.PeriodStartsAt = &current.Entitlement, current.PeriodStartsAt.UTC()
+		if overview.PeriodStartsAt.After(now) {
+			// Renewed early: the period that is ending is still the current one.
+			overview.PeriodStartsAt, _ = domain.QuotaPeriod(overview.PeriodStartsAt, current.ExpiresAt, now)
+		}
 	}
 	return overview, nil
 }

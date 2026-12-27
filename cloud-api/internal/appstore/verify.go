@@ -177,6 +177,7 @@ type Transaction struct {
 	AppAccountToken       string `json:"appAccountToken"`
 	Environment           string `json:"environment"`
 	SignedDate            int64  `json:"signedDate"`
+	IsUpgraded            bool   `json:"isUpgraded"`
 }
 
 const TypeAutoRenewable = "Auto-Renewable Subscription"

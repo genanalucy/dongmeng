@@ -12,10 +12,10 @@ import (
 
 func (p *Postgres) QuotaEntitlement(ctx context.Context, user uuid.UUID, now time.Time) (domain.QuotaEntitlement, error) {
 	var value domain.QuotaEntitlement
-	err := p.pool.QueryRow(ctx, `SELECT COALESCE(a.plan,e.kind),GREATEST(e.starts_at,COALESCE(a.period_starts_at,e.starts_at)),e.expires_at
+	err := p.pool.QueryRow(ctx, `SELECT COALESCE(`+currentPlanSQL+`,e.kind),GREATEST(e.starts_at,COALESCE(a.period_starts_at,e.starts_at)),e.expires_at
 FROM entitlements e LEFT JOIN app_store_subscriptions a ON a.entitlement_id=e.id
 WHERE e.user_id=$1 AND e.revoked_at IS NULL AND e.starts_at<=$2 AND e.expires_at>$2
-ORDER BY CASE COALESCE(a.plan,e.kind) WHEN 'max' THEN 0 WHEN 'pro' THEN 1 WHEN 'package' THEN 2 ELSE 3 END,e.expires_at DESC,e.id DESC LIMIT 1`, user, now.UTC()).
+ORDER BY CASE COALESCE(`+currentPlanSQL+`,e.kind) WHEN 'max' THEN 0 WHEN 'pro' THEN 1 WHEN 'package' THEN 2 ELSE 3 END,e.expires_at DESC,e.id DESC LIMIT 1`, user, now.UTC()).
 		Scan(&value.Plan, &value.StartsAt, &value.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.QuotaEntitlement{}, domain.ErrNoEntitlement

@@ -217,6 +217,50 @@ func TestAppStoreSubscriptionFollowsTheLastPurchase(t *testing.T) {
 		})
 	}
 
+	// Apple renews up to a day early: day 61 is tomorrow.
+	for _, test := range []struct {
+		name    string
+		steps   []step
+		plan    string // today
+		expires int
+		starts  int
+	}{
+		{"downgrade renewed early", []step{{"a", "max", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 60}}, "max", 91, 31},
+		{"and sent again", []step{{"a", "max", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 60}, {"b", "pro", 61, 91, 0, 60}}, "max", 91, 31},
+		{"the renewal comes first", []step{{"b", "pro", 61, 91, 0, 60}, {"a", "max", 31, 61, 0, 31}}, "max", 91, 31},
+		{"upgrade after an early renewal", []step{{"a", "pro", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 59}, {"c", "max", 60, 425, 0, 60}}, "max", 425, 31},
+		{"and the replaced renewal again", []step{{"a", "pro", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 59}, {"c", "max", 60, 425, 0, 60}, {"b", "pro", 61, 91, 0, 59}}, "max", 425, 31},
+		{"the running period sent again", []step{{"a", "max", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 60}, {"a", "max", 31, 61, 0, 31}}, "max", 91, 31},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := f.raw.Exec(f.ctx, `DELETE FROM app_store_subscriptions WHERE user_id=$1`, user); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.raw.Exec(f.ctx, `DELETE FROM entitlements WHERE user_id=$1 AND kind='subscription'`, user); err != nil {
+				t.Fatal(err)
+			}
+			got := run(t, test.steps...)
+			current, err := f.db.CurrentAppStoreSubscription(f.ctx, user, f.now)
+			if err != nil || current.Plan != test.plan {
+				t.Fatalf("plan shown = %q, %v", current.Plan, err)
+			}
+			if quota, err := f.db.QuotaEntitlement(f.ctx, user, f.now); err != nil || quota.Plan != test.plan {
+				t.Fatalf("plan counted = %q, %v", quota.Plan, err)
+			}
+			entitlement, err := f.db.ActiveEntitlement(f.ctx, user, f.now)
+			if err != nil || !entitlement.StartsAt.Equal(start.Add(time.Duration(test.starts)*day)) || !got.ExpiresAt.Equal(start.Add(time.Duration(test.expires)*day)) {
+				t.Fatalf("active = %+v, subscription = %+v, %v", entitlement, got, err)
+			}
+			if overview, err := f.db.AccountOverview(f.ctx, user, f.now); err != nil || overview.PeriodStartsAt.After(f.now) {
+				t.Fatalf("period = %+v, %v", overview, err)
+			}
+		})
+	}
+	// A late copy of the refund does not undo its reversal.
+	if got := run(t, step{"a", "pro", 60, 90, 0, 60}, step{"a", "pro", 60, 90, 61, 61}, step{"a", "pro", 60, 90, 0, 62}, step{"a", "pro", 60, 90, 61, 61}); got.RevokedAt != nil {
+		t.Fatalf("got %+v", got)
+	}
+
 	// An administrator's decision stands when the app sends the purchase again.
 	got := run(t, step{"a", "pro", 60, 90, 0, 60})
 	if _, err := f.raw.Exec(f.ctx, `UPDATE entitlements SET revoked_at=GREATEST(now(),created_at) WHERE id=$1`, got.EntitlementID); err != nil {

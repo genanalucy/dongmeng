@@ -66,7 +66,8 @@ func (a api) transactionParams(signed string, now time.Time) (domain.ApplyAppSto
 		return domain.ApplyAppStoreTransactionParams{}, tx.OriginalTransactionID, errTransactionSkipped
 	}
 	plan, known := a.appStore.Products[tx.ProductID]
-	if tx.Type != appstore.TypeAutoRenewable || !known {
+	// An upgraded transaction was replaced by another one, which decides.
+	if tx.Type != appstore.TypeAutoRenewable || !known || tx.IsUpgraded {
 		return domain.ApplyAppStoreTransactionParams{}, tx.OriginalTransactionID, errTransactionSkipped
 	}
 	params := domain.ApplyAppStoreTransactionParams{
