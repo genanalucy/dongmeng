@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -428,5 +430,29 @@ func TestHistoryProjectOperationsRejectMalformedShapes(t *testing.T) {
 	}
 	if len(store.applied) != 0 {
 		t.Fatalf("malformed operations reached the store: %d", len(store.applied))
+	}
+}
+
+// Clients stop sending what gets a 400, so a stalled upload must not get one.
+func TestHistoryPushThatStallsIsNotABadRequest(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api{historyCipher: &historycrypto.Cipher{}}.historyPush(w, r)
+	}))
+	server.Config.ReadTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"operations\":["))
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("status = %d", response.StatusCode)
 	}
 }

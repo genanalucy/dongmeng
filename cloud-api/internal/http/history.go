@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -41,7 +43,13 @@ func (a api) historyPush(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Operations []historyOperationRequest `json:"operations"`
 	}
-	if decode(w, r, &request) != nil || len(request.Operations) < 1 || len(request.Operations) > historySyncPageSize {
+	err := decode(w, r, &request)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// A stalled network, not a bad request: clients drop what is refused.
+		writeError(w, r, http.StatusRequestTimeout, "request_timeout")
+		return
+	}
+	if err != nil || len(request.Operations) < 1 || len(request.Operations) > historySyncPageSize {
 		inputError(w, r)
 		return
 	}
@@ -57,7 +65,8 @@ func (a api) historyPush(w http.ResponseWriter, r *http.Request) {
 		}
 		operations = append(operations, params)
 	}
-	cursors, err := []int64{}, error(nil)
+	cursors := []int64{}
+	err = nil
 	if len(operations) > 0 {
 		cursors, err = a.store.ApplyHistoryOperations(r.Context(), operations)
 	}
