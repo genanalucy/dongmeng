@@ -695,6 +695,19 @@ func (p *Postgres) AccountIdentity(ctx context.Context, userID uuid.UUID) (domai
 
 func (p *Postgres) UpdateIdentity(ctx context.Context, input domain.UpdateIdentityParams) (domain.User, error) {
 	var user domain.User
+	// A password is checked before the transaction opens: that takes a while,
+	// and would hold a connection and the user's row.
+	verifiedHash := ""
+	if input.AppleSubject == "" && input.EmailCode == "" {
+		hash, err := p.UserPasswordHash(ctx, input.UserID)
+		if err != nil {
+			return domain.User{}, err
+		}
+		if valid, err := auth.VerifyPassword(hash, input.CurrentPassword); err != nil || !valid {
+			return domain.User{}, domain.ErrUnauthorized
+		}
+		verifiedHash = hash
+	}
 	// refused is returned after the transaction commits, so a wrong code counts
 	// as an attempt. Nothing is written to the account before that point.
 	var refused error
@@ -727,8 +740,8 @@ func (p *Postgres) UpdateIdentity(ctx context.Context, input domain.UpdateIdenti
 				return nil
 			}
 		default:
-			valid, err := auth.VerifyPassword(hash, input.CurrentPassword)
-			if err != nil || !valid {
+			// The password was changed since it was checked.
+			if verifiedHash == "" || hash != verifiedHash {
 				return domain.ErrUnauthorized
 			}
 			withPassword = true

@@ -711,10 +711,7 @@ func (a api) login(w http.ResponseWriter, r *http.Request) {
 		invalidCredentials(w, r)
 		return
 	}
-	// Not fatal: the attempt then counts as a wrong one until the hour is over.
-	if err := a.store.ReleaseLoginAttempt(r.Context(), attempt); err != nil && a.logger != nil {
-		a.logger.Warn("login attempt was not released", "request_id", RequestIDFromContext(r.Context()))
-	}
+	a.releaseLoginAttempt(r, attempt)
 	// Only the account's own password gets this far, so naming the reason
 	// tells a stranger nothing.
 	if u.DisabledAt != nil {
@@ -1130,6 +1127,12 @@ func (a api) accountIdentityProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+// passwordWasRight tells from UpdateIdentity's answer whether it got past the
+// password: these refusals come after it.
+func passwordWasRight(err error) bool {
+	return err == nil || errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrEmailCodeInvalid)
+}
+
 // accountIdentity handles PATCH /api/v1/account/identity. The change needs
 // exactly one confirmation: the current password, a new Sign in with Apple
 // token of the linked Apple account, or a code sent to the current address.
@@ -1210,7 +1213,25 @@ func (a api) accountIdentity(w http.ResponseWriter, r *http.Request) {
 		}
 		params.AppleSubject = identity.Subject
 	}
+	// Wrong passwords count together with those at sign-in, so a stolen access
+	// token cannot be used to guess the password here.
+	var attempt *domain.LoginAttempt
+	if request.CurrentPassword != "" {
+		reserved := a.loginAttempt(r, p.id.String())
+		if err := a.store.ReserveLoginAttempt(r.Context(), reserved, a.now().UTC()); err != nil {
+			if errors.Is(err, domain.ErrRateLimited) {
+				writeRateLimited(w, r, err)
+				return
+			}
+			internalError(w, r, err)
+			return
+		}
+		attempt = &reserved
+	}
 	user, err := a.store.UpdateIdentity(r.Context(), params)
+	if attempt != nil && passwordWasRight(err) {
+		a.releaseLoginAttempt(r, *attempt)
+	}
 	if errors.Is(err, domain.ErrUnauthorized) || errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrForbidden) {
 		invalidCredentials(w, r)
 		return

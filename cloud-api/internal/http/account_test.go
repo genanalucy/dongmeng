@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -203,6 +204,29 @@ func TestAccountIdentityMapsCredentialAndConflictFailuresToGenericResponses(t *t
 				t.Fatalf("response = %d %s", response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestAccountIdentityCountsWrongPasswordsLikeSignIn(t *testing.T) {
+	owner := uuid.New()
+	const body = `{"username":"alice_01","current_password":"Aa123456"}`
+	for _, test := range []struct {
+		err      error
+		released int
+	}{{nil, 1}, {domain.ErrConflict, 1}, {domain.ErrUnauthorized, 0}, {errors.New("down"), 0}} {
+		store := &accountTestStore{adminContractStore: adminContractStore{enabled: true}, identityErr: test.err}
+		router, issuer, now := newAccountRouter(t, store)
+		accountRequest(router, http.MethodPatch, "/api/v1/account/identity", adminAccessToken(t, issuer, owner, domain.RoleUser, now), body)
+		if len(store.loginAttempts) != 1 || store.loginReleases != test.released {
+			t.Fatalf("%v: %d counted, %d taken back, want 1 and %d", test.err, len(store.loginAttempts), store.loginReleases, test.released)
+		}
+	}
+
+	store := &accountTestStore{adminContractStore: adminContractStore{enabled: true, loginLimitErr: domain.RateLimitedError{RetryAfterSeconds: 1200}}}
+	router, issuer, now := newAccountRouter(t, store)
+	response := accountRequest(router, http.MethodPatch, "/api/v1/account/identity", adminAccessToken(t, issuer, owner, domain.RoleUser, now), body)
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "1200" || store.identityInput.UserID != uuid.Nil {
+		t.Fatalf("over the limit: %d %s", response.Code, response.Body)
 	}
 }
 

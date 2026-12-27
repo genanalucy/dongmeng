@@ -33,3 +33,11 @@ func (a api) loginAttempt(r *http.Request, account string) domain.LoginAttempt {
 	}
 	return attempt
 }
+
+// releaseLoginAttempt takes the attempt back after a right password. Failing
+// is not fatal: it then counts as a wrong one until the hour is over.
+func (a api) releaseLoginAttempt(r *http.Request, attempt domain.LoginAttempt) {
+	if err := a.store.ReleaseLoginAttempt(r.Context(), attempt); err != nil && a.logger != nil {
+		a.logger.Warn("login attempt was not released", "request_id", RequestIDFromContext(r.Context()))
+	}
+}
