@@ -145,6 +145,16 @@ func TestPurchasesAppleReportsFreeWithoutSubscription(t *testing.T) {
 	}
 }
 
+// The app only finishes a transaction that was applied, and asks again forever
+// about one that was skipped.
+func TestPurchasesAppleSettlesAnUpgradedTransaction(t *testing.T) {
+	store := &appStoreHTTPStore{}
+	w := postPurchases(t, appStoreAPI(store, fakeDecoder{"old": signedTransaction(map[string]any{"isUpgraded": true})}), `{"signed_transactions":["old"]}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"applied":1`) || len(store.applied) != 0 {
+		t.Fatalf("%d %s, %d applied", w.Code, w.Body, len(store.applied))
+	}
+}
+
 func TestPurchasesAppleErrors(t *testing.T) {
 	decoder := fakeDecoder{
 		"ok":           signedTransaction(nil),

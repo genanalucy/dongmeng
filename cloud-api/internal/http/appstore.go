@@ -49,6 +49,8 @@ type appStoreStore interface {
 var (
 	errTransactionRejected = errors.New("transaction rejected")
 	errTransactionSkipped  = errors.New("transaction skipped")
+	// An upgrade replaced it: that other transaction decides.
+	errTransactionReplaced = errors.New("transaction replaced")
 )
 
 // transactionParams verifies one signed transaction and maps it to a plan.
@@ -66,9 +68,11 @@ func (a api) transactionParams(signed string, now time.Time) (domain.ApplyAppSto
 		return domain.ApplyAppStoreTransactionParams{}, tx.OriginalTransactionID, errTransactionSkipped
 	}
 	plan, known := a.appStore.Products[tx.ProductID]
-	// An upgraded transaction was replaced by another one, which decides.
-	if tx.Type != appstore.TypeAutoRenewable || !known || tx.IsUpgraded {
+	if tx.Type != appstore.TypeAutoRenewable || !known {
 		return domain.ApplyAppStoreTransactionParams{}, tx.OriginalTransactionID, errTransactionSkipped
+	}
+	if tx.IsUpgraded {
+		return domain.ApplyAppStoreTransactionParams{}, tx.OriginalTransactionID, errTransactionReplaced
 	}
 	params := domain.ApplyAppStoreTransactionParams{
 		TransactionID:         tx.TransactionID,
@@ -138,6 +142,11 @@ func (a api) purchasesApple(w http.ResponseWriter, r *http.Request) {
 		params, _, err := a.transactionParams(signed, now)
 		if errors.Is(err, errTransactionSkipped) {
 			skipped++
+			continue
+		}
+		if errors.Is(err, errTransactionReplaced) {
+			// Dealt with: the app may finish it.
+			applied++
 			continue
 		}
 		if err != nil {
@@ -215,7 +224,7 @@ func (a api) appStoreNotification(w http.ResponseWriter, r *http.Request) {
 		params, original, err := a.transactionParams(notification.Data.SignedTransactionInfo, now)
 		record.OriginalTransactionID = original
 		switch {
-		case errors.Is(err, errTransactionSkipped):
+		case errors.Is(err, errTransactionSkipped), errors.Is(err, errTransactionReplaced):
 		case err != nil:
 			writeError(w, r, http.StatusBadRequest, "invalid_notification")
 			return
