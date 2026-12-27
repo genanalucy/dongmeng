@@ -18,6 +18,9 @@ import (
 )
 
 type adminContractStore struct {
+	loginAttempts []domain.LoginAttempt
+	loginLimitErr error
+	loginReleases int
 	domain.Store
 	enabled           bool
 	deleted           bool
@@ -716,4 +719,14 @@ func TestRequireStillAcceptsPreMigrationTokensAgainstDefaultVersion(t *testing.T
 	if response := adminRequest(router, "/api/v1/admin/users", token); response.Code != http.StatusOK {
 		t.Fatalf("pre-migration token status = %d, want 200 while version stays 0", response.Code)
 	}
+}
+
+func (s *adminContractStore) ReserveLoginAttempt(_ context.Context, x domain.LoginAttempt, _ time.Time) error {
+	s.loginAttempts = append(s.loginAttempts, x)
+	return s.loginLimitErr
+}
+
+func (s *adminContractStore) ReleaseLoginAttempt(context.Context, domain.LoginAttempt) error {
+	s.loginReleases++
+	return nil
 }

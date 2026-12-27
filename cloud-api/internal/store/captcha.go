@@ -101,7 +101,7 @@ func updateRegistrationRateLimit(ctx context.Context, t pgx.Tx, keyType string, 
 // cleanupWindowedRateLimits performs bounded, idempotent cleanup of expired
 // fixed-window buckets before any bucket update in the same transaction.
 func cleanupWindowedRateLimits(ctx context.Context, t pgx.Tx, table string, now time.Time) error {
-	_, err := t.Exec(ctx, `DELETE FROM `+table+` WHERE (key_type,key_hash) IN (SELECT key_type,key_hash FROM `+table+` WHERE window_started_at <= $1::timestamptz - interval '1 hour' ORDER BY window_started_at LIMIT 100)`, now.UTC())
+	_, err := t.Exec(ctx, `DELETE FROM `+table+` WHERE (key_type,key_hash) IN (SELECT key_type,key_hash FROM `+table+` WHERE window_started_at <= $1::timestamptz - interval '1 hour' ORDER BY window_started_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, now.UTC())
 	return storeErr(err)
 }
 

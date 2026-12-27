@@ -839,4 +839,5 @@ type Store interface {
 	RecordingStore
 	FeedbackStore
 	AccountStorageStore
+	LoginLimitStore
 }

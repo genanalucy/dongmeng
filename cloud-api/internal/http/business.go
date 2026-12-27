@@ -81,6 +81,7 @@ type api struct {
 	recordings               *RecordingOptions
 	recordingMaxBytes        int64
 	recordingUserMaxBytes    int64
+	loginLimitKey            []byte
 	logger                   *slog.Logger
 	now                      func() time.Time
 }
@@ -685,14 +686,34 @@ func (a api) login(w http.ResponseWriter, r *http.Request) {
 	default:
 		e = domain.ErrNotFound
 	}
+	account := u.ID.String()
+	if errors.Is(e, domain.ErrNotFound) {
+		u, hash, account = domain.User{}, "", "absent:"+identifier.Value
+	} else if e != nil {
+		internalError(w, r, e)
+		return
+	}
+	attempt := a.loginAttempt(r, account)
+	if err := a.store.ReserveLoginAttempt(r.Context(), attempt, a.now().UTC()); err != nil {
+		if errors.Is(err, domain.ErrRateLimited) {
+			writeRateLimited(w, r, err)
+			return
+		}
+		internalError(w, r, err)
+		return
+	}
+	ok, e := auth.VerifyLoginPassword(r.Context(), hash, x.Password)
 	if e != nil {
+		internalError(w, r, e)
+		return
+	}
+	if !ok {
 		invalidCredentials(w, r)
 		return
 	}
-	ok, e := auth.VerifyPassword(hash, x.Password)
-	if e != nil || !ok {
-		invalidCredentials(w, r)
-		return
+	// Not fatal: the attempt then counts as a wrong one until the hour is over.
+	if err := a.store.ReleaseLoginAttempt(r.Context(), attempt); err != nil && a.logger != nil {
+		a.logger.Warn("login attempt was not released", "request_id", RequestIDFromContext(r.Context()))
 	}
 	// Only the account's own password gets this far, so naming the reason
 	// tells a stranger nothing.

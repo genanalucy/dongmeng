@@ -128,6 +128,8 @@ func NewRouter(options RouterOptions) http.Handler {
 	api.emailSignIn = options.EmailSignIn
 	api.appStore = options.AppStore
 	api.recordings = options.Recordings
+	// Derived, so the limit needs no setting of its own.
+	api.loginLimitKey = registrationRateLimitKey([]byte(options.Config.AccessSecret), "login-limit-key")
 	api.recordingMaxBytes = options.Config.RecordingsMaxBytes
 	api.recordingUserMaxBytes = options.Config.RecordingsUserMaxBytes
 	// The internal Agent service boundary is mounted only when the deployment
