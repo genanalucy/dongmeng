@@ -458,13 +458,13 @@ func validateOrigin(origin, environment string) error {
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
-		return fmt.Errorf("invalid CORS origin %q", origin)
+		return errors.New("CORS_ALLOWED_ORIGINS contains an invalid origin")
 	}
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return fmt.Errorf("CORS origin %q must use http or https", origin)
+		return errors.New("CORS_ALLOWED_ORIGINS entries must use http or https")
 	}
 	if environment != "development" && environment != "test" && parsed.Scheme != "https" {
-		return fmt.Errorf("CORS origin %q must use https outside development/test", origin)
+		return errors.New("CORS_ALLOWED_ORIGINS entries must use https outside development/test")
 	}
 	return nil
 }
@@ -531,7 +531,7 @@ func durationEnv(name string, fallback time.Duration) (time.Duration, error) {
 	}
 	parsed, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a duration: %w", name, err)
+		return 0, fmt.Errorf("%s must be a duration", name)
 	}
 	return parsed, nil
 }
@@ -543,7 +543,7 @@ func boolEnv(name string, fallback bool) (bool, error) {
 	}
 	parsed, err := strconv.ParseBool(value)
 	if err != nil {
-		return false, fmt.Errorf("%s must be true or false: %w", name, err)
+		return false, fmt.Errorf("%s must be true or false", name)
 	}
 	return parsed, nil
 }
@@ -555,7 +555,7 @@ func floatEnv(name string, fallback float64) (float64, error) {
 	}
 	parsed, err := strconv.ParseFloat(value, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be numeric: %w", name, err)
+		return 0, fmt.Errorf("%s must be numeric", name)
 	}
 	return parsed, nil
 }
@@ -567,7 +567,7 @@ func intEnv(name string, fallback int) (int, error) {
 	}
 	parsed, err := strconv.Atoi(value)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+		return 0, fmt.Errorf("%s must be an integer", name)
 	}
 	return parsed, nil
 }
@@ -579,7 +579,7 @@ func int64Env(name string, fallback int64) (int64, error) {
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+		return 0, fmt.Errorf("%s must be an integer", name)
 	}
 	return parsed, nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -110,7 +111,8 @@ func main() {
 func run(logger *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
-		return errors.New("invalid cloud-api configuration")
+		// Load names the settings that are wrong and never repeats a value.
+		return fmt.Errorf("invalid cloud-api configuration: %w", err)
 	}
 	captcha, err := newCaptchaService(cfg)
 	if err != nil {
