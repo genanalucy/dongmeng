@@ -300,14 +300,28 @@ func (m *audioMeter) seconds() int {
 	return int((m.frames.Load()*pcmFrameMilliseconds + 500) / 1000)
 }
 
-// authorizeSession performs one bounded Cloud authorization round trip and
-// reports the connection's speech total with it.
-func (s *Server) authorizeSession(ctx context.Context, sessionToken string, meter *audioMeter) (cloudauth.Decision, error) {
+// audioReportStep is how much new speech a running connection collects before
+// it reports again. Every report costs the Cloud a write and a look at the
+// allowance, while the authorization itself stays once per interval.
+const audioReportStep = 5
+
+// authorizeRunning re-authorizes a running connection and reports its speech
+// total once at least audioReportStep seconds are new.
+func (s *Server) authorizeRunning(ctx context.Context, sessionToken string, meter *audioMeter) (cloudauth.Decision, error) {
+	seconds := meter.seconds()
+	if int64(seconds)-meter.acknowledged.Load() < audioReportStep {
+		seconds = 0
+	}
+	return s.authorizeSession(ctx, sessionToken, meter.connectionID, seconds, meter)
+}
+
+// authorizeSession performs one bounded Cloud authorization round trip. An
+// empty connectionID marks the first check, before anything was streamed.
+func (s *Server) authorizeSession(ctx context.Context, sessionToken, connectionID string, seconds int, meter *audioMeter) (cloudauth.Decision, error) {
 	authCtx, cancel := context.WithTimeout(ctx, s.governance.Timeout)
 	defer cancel()
-	seconds := meter.seconds()
-	decision, err := s.cloudAuthorizer.Authorize(authCtx, sessionToken, cloudauth.Audio{ConnectionID: meter.connectionID, Seconds: seconds})
-	if err == nil {
+	decision, err := s.cloudAuthorizer.Authorize(authCtx, sessionToken, cloudauth.Audio{ConnectionID: connectionID, Seconds: seconds})
+	if err == nil && seconds > 0 {
 		meter.acknowledged.Store(int64(seconds))
 	}
 	return decision, err
@@ -317,8 +331,8 @@ func (s *Server) authorizeSession(ctx context.Context, sessionToken string, mete
 // example a face-to-face turn shorter than one interval. The connection is
 // already over, so the answer does not matter.
 func (s *Server) reportRemainingAudio(sessionToken string, meter *audioMeter) {
-	if int64(meter.seconds()) > meter.acknowledged.Load() {
-		_, _ = s.authorizeSession(context.Background(), sessionToken, meter)
+	if seconds := meter.seconds(); int64(seconds) > meter.acknowledged.Load() {
+		_, _ = s.authorizeSession(context.Background(), sessionToken, meter.connectionID, seconds, meter)
 	}
 }
 
@@ -337,7 +351,7 @@ func (s *Server) governSession(ctx context.Context, sessionToken string, meter *
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			decision, err := s.authorizeSession(ctx, sessionToken, meter)
+			decision, err := s.authorizeRunning(ctx, sessionToken, meter)
 			if err != nil {
 				if unreachableSince.IsZero() {
 					unreachableSince = time.Now()
@@ -523,7 +537,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	// an immediate fail-closed denial: the session has not been proven active.
 	meter := newAudioMeter()
 	if s.cloudGovernanceEnabled() {
-		decision, err := s.authorizeSession(ctx, sessionToken, meter)
+		decision, err := s.authorizeSession(ctx, sessionToken, "", 0, meter)
 		if err != nil || !decision.Active {
 			code, message := governanceDenial(err, decision)
 			s.logError(claims.SessionID, direction, "session_governance_denied", code, "")

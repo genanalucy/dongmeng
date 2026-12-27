@@ -184,7 +184,7 @@ func TestAuthorizeReportsAudioInHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, audio := range []Audio{{ConnectionID: "c1", Seconds: 42}, {ConnectionID: "c1"}} {
+	for _, audio := range []Audio{{ConnectionID: "c1", Seconds: 42}, {ConnectionID: "c1"}, {}} {
 		if decision, err := client.Authorize(context.Background(), "a.b.c", audio); err != nil || decision.Active || decision.Reason != ReasonQuotaExhausted {
 			t.Fatalf("Authorize() = %#v, %v", decision, err)
 		}
@@ -192,7 +192,10 @@ func TestAuthorizeReportsAudioInHeaders(t *testing.T) {
 	if headers[0].Get(connectionHeader) != "c1" || headers[0].Get(audioSecondsHeader) != "42" {
 		t.Fatalf("headers = %v", headers[0])
 	}
-	if headers[1].Get(connectionHeader) != "" || headers[1].Get(audioSecondsHeader) != "" {
-		t.Fatalf("a connection without speech sent headers: %v", headers[1])
+	if headers[1].Get(connectionHeader) != "c1" || len(headers[1].Values(audioSecondsHeader)) != 0 {
+		t.Fatalf("a check with nothing new sent %v, want the connection alone", headers[1])
+	}
+	if len(headers[2].Values(connectionHeader)) != 0 || len(headers[2].Values(audioSecondsHeader)) != 0 {
+		t.Fatalf("the first check sent audio headers: %v", headers[2])
 	}
 }

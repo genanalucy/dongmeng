@@ -52,7 +52,8 @@ type Decision struct {
 }
 
 // Audio is the speech one Agent connection has streamed to the provider so
-// far. Seconds is a running total, so repeating a report is harmless.
+// far. Seconds is a running total, so repeating a report is harmless; zero
+// means there is nothing new to count since the last report.
 type Audio struct {
 	ConnectionID string
 	Seconds      int
@@ -124,9 +125,11 @@ func (c *Client) Authorize(ctx context.Context, sessionToken string, audio Audio
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+c.serviceToken)
-	if audio.ConnectionID != "" && audio.Seconds > 0 {
+	if audio.ConnectionID != "" {
 		request.Header.Set(connectionHeader, audio.ConnectionID)
-		request.Header.Set(audioSecondsHeader, strconv.Itoa(audio.Seconds))
+		if audio.Seconds > 0 {
+			request.Header.Set(audioSecondsHeader, strconv.Itoa(audio.Seconds))
+		}
 	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {

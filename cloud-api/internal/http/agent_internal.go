@@ -57,6 +57,14 @@ func reportedAudio(r *http.Request) (uuid.UUID, int, bool) {
 	return connection, seconds, true
 }
 
+// nothingNewToCount reports whether the Agent named its connection without a
+// total: nothing was used since its last report, so the allowance needs no
+// new look. A first check and an older Agent never do this.
+func nothingNewToCount(r *http.Request) bool {
+	connection, err := uuid.Parse(r.Header.Get(agentConnectionHeader))
+	return err == nil && connection != uuid.Nil && r.Header.Get(agentAudioSecondsHeader) == ""
+}
+
 type agentAuthorizeRequest struct {
 	// Token is the compact translation-session JWT exactly as the Agent
 	// received it from its client. No caller-supplied user, session, or
@@ -127,7 +135,7 @@ func (a api) agentSessionAuthorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	claims, err := a.sessionAuthorizer.AuthorizeTranslationSession(r.Context(), request.Token, a.now())
-	if err == nil {
+	if err == nil && !nothingNewToCount(r) {
 		quotaErr := a.sessionAuthorizer.CheckRunningQuota(r.Context(), claims, a.now())
 		if errors.Is(quotaErr, domain.ErrQuotaExhausted) {
 			writeJSON(w, http.StatusOK, agentAuthorizeResponse{Active: false, Reason: string(domain.TerminationQuotaExhausted)})

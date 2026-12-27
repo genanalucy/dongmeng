@@ -356,8 +356,8 @@ func TestSpeechIsMeteredEvenWhenTheConnectionEndsBeforeTheNextCheck(t *testing.T
 	if event := readEvent(t, conn); event.Type != "ready" {
 		t.Fatalf("event = %#v, want ready", event)
 	}
-	if first := authorizer.reported(); first.ConnectionID == "" || first.Seconds != 0 {
-		t.Fatalf("audio on connect = %#v, want an id and no speech", first)
+	if first := authorizer.reported(); first != (cloudauth.Audio{}) {
+		t.Fatalf("audio on connect = %#v, want none", first)
 	}
 	// 25 frames of 80 ms are two seconds of speech.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -382,5 +382,37 @@ func TestSpeechIsMeteredEvenWhenTheConnectionEndsBeforeTheNextCheck(t *testing.T
 			t.Fatalf("reported audio = %#v, want 2 seconds", authorizer.reported())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The Cloud is asked at every interval but told the total only once enough of
+// it is new, and a failed report is sent again.
+func TestRunningConnectionReportsSpeechInSteps(t *testing.T) {
+	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}}
+	s := &Server{cloudAuthorizer: authorizer, governance: GovernanceTimings{Timeout: time.Second}}
+	meter := newAudioMeter()
+	check := func(seconds, want int) {
+		t.Helper()
+		meter.frames.Store(int64(seconds * 1000 / pcmFrameMilliseconds))
+		_, _ = s.authorizeRunning(context.Background(), "token", meter)
+		if got := authorizer.reported(); got.ConnectionID != meter.connectionID || got.Seconds != want {
+			t.Fatalf("after %d s the Cloud was told %#v, want %d s", seconds, got, want)
+		}
+	}
+	check(4, 0)
+	check(5, 5)
+	check(9, 0)
+	authorizer.mu.Lock()
+	authorizer.err = cloudauth.ErrUnavailable
+	authorizer.mu.Unlock()
+	check(10, 10)
+	authorizer.mu.Lock()
+	authorizer.err = nil
+	authorizer.mu.Unlock()
+	check(11, 11)
+	check(12, 0)
+	s.reportRemainingAudio("token", meter)
+	if got := authorizer.reported(); got.Seconds != 12 {
+		t.Fatalf("the last report was %#v, want 12 s", got)
 	}
 }

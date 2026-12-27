@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/dngmeng/cloud-api/internal/config"
 	"github.com/dngmeng/cloud-api/internal/domain"
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
@@ -171,5 +174,45 @@ func TestMeteringProblemsNeverStopATranslation(t *testing.T) {
 	store.recordErr, store.planErr = errors.New("database down"), errors.New("database down")
 	if response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, uuid.NewString(), "5"); !strings.Contains(response.Body.String(), `"active":true`) {
 		t.Errorf("store failure: %s", response.Body)
+	}
+}
+
+// A named connection without a total has used nothing new, so neither the
+// meter nor the allowance is touched. A first check names no connection.
+func TestAllowanceIsCheckedOnlyWhenSomethingWasUsed(t *testing.T) {
+	token := agentTestToken(t, agentTestTokenIssuer())
+	for _, tt := range []struct{ connection, want string }{
+		{uuid.NewString(), `"active":true`},
+		{"", `"reason":"quota_exhausted"`},
+	} {
+		store := proStore(10860)
+		response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, tt.connection, "")
+		if !strings.Contains(response.Body.String(), tt.want) || len(store.recorded) != 0 {
+			t.Errorf("connection %q: %s, recorded %v", tt.connection, response.Body, store.recorded)
+		}
+	}
+}
+
+// The once-a-second check stays out of the log while it is answered; anything
+// else about it is still written down.
+func TestAnsweredAgentChecksStayOutOfTheAccessLog(t *testing.T) {
+	var log bytes.Buffer
+	handler := chi.NewRouter()
+	handler.Use(AccessLog(slog.New(slog.NewTextHandler(&log, nil))))
+	status := http.StatusOK
+	answer := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	handler.Post(AgentInternalAuthorizePath, answer)
+	handler.Post("/other", answer)
+	lines := func(path string) int {
+		log.Reset()
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path, nil))
+		return strings.Count(log.String(), "http request")
+	}
+	if check, other := lines(AgentInternalAuthorizePath), lines("/other"); check != 0 || other != 1 {
+		t.Fatalf("logged %d answered checks and %d other requests, want 0 and 1", check, other)
+	}
+	status = http.StatusServiceUnavailable
+	if lines(AgentInternalAuthorizePath) != 1 {
+		t.Fatal("a failed check was not logged")
 	}
 }

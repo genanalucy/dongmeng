@@ -116,10 +116,16 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			logger.Info("http request",
+			route, level := routePattern(r), slog.LevelInfo
+			if route == AgentInternalAuthorizePath && status == http.StatusOK {
+				// The Agent asks once a second for every running translation.
+				// Answered checks would bury everything else in the log.
+				level = slog.LevelDebug
+			}
+			logger.Log(r.Context(), level, "http request",
 				"request_id", RequestIDFromContext(r.Context()),
 				"method", r.Method,
-				"route", routePattern(r),
+				"route", route,
 				"status", status,
 				"response_bytes", writer.bytes,
 				"duration_ms", time.Since(started).Milliseconds(),
