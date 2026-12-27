@@ -62,6 +62,11 @@ func main() {
 		logger.Error("session authorization configuration invalid", "error_code", "INVALID_SESSION_AUTH_CONFIGURATION")
 		os.Exit(1)
 	}
+	maxActive, err := config.LoadMaxActive(os.Getenv)
+	if err != nil {
+		logger.Error("translation limit invalid", "error_code", "INVALID_TRANSLATION_MAX_ACTIVE")
+		os.Exit(1)
+	}
 	var sessionVerifier *sessionauth.Verifier
 	if sessionAuthConfig.Enabled {
 		sessionVerifier, err = sessionauth.NewVerifier(sessionauth.Config{
@@ -104,6 +109,7 @@ func main() {
 		Logger:    logger, SessionVerifier: sessionVerifier,
 		CloudAuthorizer:    cloudAuthorizer,
 		SupportedLanguages: speechLanguages,
+		MaxActive:          maxActive,
 		Governance: server.GovernanceTimings{
 			Interval:  sessionAuthConfig.ReauthInterval,
 			Timeout:   sessionAuthConfig.ReauthTimeout,

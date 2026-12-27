@@ -107,6 +107,8 @@ type Options struct {
 	// SupportedLanguages is the start whitelist. The zero value means
 	// speechlang.Default() (zh, en, fr, vi).
 	SupportedLanguages speechlang.List
+	// MaxActive is how many devices may translate at once; 0 means no limit.
+	MaxActive int
 }
 
 type Server struct {
@@ -119,6 +121,7 @@ type Server struct {
 	registry        *connectionRegistry
 	languages       speechlang.List
 	drain           *drainState
+	seats           *seats
 }
 
 func New(opts Options) *Server {
@@ -142,7 +145,7 @@ func New(opts Options) *Server {
 		astClient: client, origins: origins, logger: logger,
 		sessionVerifier: opts.SessionVerifier, cloudAuthorizer: opts.CloudAuthorizer,
 		governance: normalizeGovernance(opts.Governance), registry: newConnectionRegistry(),
-		languages: languages, drain: newDrainState(),
+		languages: languages, drain: newDrainState(), seats: newSeats(opts.MaxActive),
 	}
 }
 
@@ -500,6 +503,20 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			return
 		}
 	}
+	translated := false
+	// Without authorization there is no user, only the session.
+	device := start.UserID + "\x1f" + start.InstallID + "\x1f"
+	if s.sessionVerifier == nil {
+		device += start.SessionID
+	}
+	count, ok := s.seats.take(device, time.Now())
+	if !ok {
+		s.logError(start.SessionID, direction, "server_full", serverBusyCode, "")
+		emit(browserEvent{Type: "error", Code: serverBusyCode, Message: serverBusyMessage})
+		return
+	}
+	defer func() { s.seats.leave(device, time.Now(), translated) }()
+	s.logger.Info("agent event", "session", start.SessionID, "event", "seat_taken", "active", count, "limit", s.seats.limit)
 	// Cloud governance: consult the persisted session lifecycle before the
 	// provider starts, so an already ended, replaced, revoked, or otherwise
 	// terminated session never reaches the provider. An unreachable Cloud is
@@ -625,12 +642,17 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		} else if errors.Is(err, ast.ErrProviderUnavailable) {
 			code = "TRANSLATION_PROVIDER_UNAVAILABLE"
 		}
+		message := "translation service is unavailable"
+		if code == ast.QwenRateLimited {
+			message = serverBusyMessage
+		}
 		logID := ast.ErrorLogID(err)
 		s.logError(start.SessionID, direction, "ast_start_failed", code, logID)
-		emit(browserEvent{Type: "error", Code: code, Message: "translation service is unavailable", LogID: logID})
+		emit(browserEvent{Type: "error", Code: code, Message: message, LogID: logID})
 		return
 	}
 	defer func() { _ = astSession.Close() }()
+	translated = true
 	logTiming("start_to_ready_ms", time.Since(startedAt).Milliseconds())
 
 	if !emit(browserEvent{Type: "ready"}) {

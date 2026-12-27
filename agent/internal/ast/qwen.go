@@ -18,6 +18,15 @@ import (
 const qwenModel = "qwen3.8-livetranslate-flash-realtime"
 
 // Only fixed error codes cross this boundary, never provider messages/credentials.
+// QwenRateLimited means that the whole Qwen account opened too many
+// connections in the last minute. It passes by itself.
+const QwenRateLimited = "QWEN_RATE_LIMITED"
+
+func qwenThrottled(code string) bool {
+	code = strings.ToLower(code)
+	return strings.Contains(code, "throttling") || strings.Contains(code, "limit_requests") || strings.Contains(code, "rate_limit")
+}
+
 type QwenError struct{ Code string }
 
 func (e QwenError) Error() string { return e.Code }
@@ -47,9 +56,12 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	query.Set("model", qwenModel)
 	endpoint.RawQuery = query.Encode()
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
+	conn, response, err := websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
 	cancel()
 	if err != nil {
+		if response != nil && response.StatusCode == http.StatusTooManyRequests {
+			return nil, QwenError{QwenRateLimited}
+		}
 		return nil, QwenError{"QWEN_CONNECT_FAILED"}
 	}
 	conn.SetReadLimit(2 << 20)
@@ -75,6 +87,9 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 		}
 		if event.Code != "" || event.Type == "error" {
 			s.Close()
+			if qwenThrottled(event.Code) {
+				return nil, QwenError{QwenRateLimited}
+			}
 			return nil, QwenError{"QWEN_SESSION_REJECTED"}
 		}
 		if event.Type == "session.updated" {

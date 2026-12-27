@@ -135,6 +135,20 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 }
 
+// LoadMaxActive reads how many devices may translate at the same time. Missing
+// or 0 means no limit.
+func LoadMaxActive(getenv func(string) string) (int, error) {
+	raw := strings.TrimSpace(getenv("TRANSLATION_MAX_ACTIVE"))
+	if raw == "" {
+		return 0, nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < 0 {
+		return 0, errors.New("invalid translation limit")
+	}
+	return limit, nil
+}
+
 // LoadSessionAuth reads session authorization through the supplied lookup only.
 // Missing, empty, or trimmed "false" leaves authorization disabled and does not
 // request key, issuer, audience, or duration inputs. Trimmed "true" requires the
