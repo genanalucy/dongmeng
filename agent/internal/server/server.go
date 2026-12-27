@@ -427,6 +427,8 @@ var (
 	// minutes. Until then its translation would keep a seat and the provider.
 	clientPingEvery = 15 * time.Second
 	clientPingWait  = 20 * time.Second
+	// After the last event the app hangs up. If it does not, the server does.
+	hangUpAfter = 10 * time.Second
 	// The provider connection is cut after an hour. Finish the sentence and
 	// let the app connect again before that.
 	connectionWindUp = 59 * time.Minute
@@ -703,12 +705,20 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	}
 	// Usually the app hangs up. A restart cannot wait for that.
 	go func() {
-		for _, signal := range []<-chan struct{}{upstreamDone, s.drain.draining} {
-			select {
-			case <-signal:
-			case <-ctx.Done():
-				return
-			}
+		select {
+		case <-upstreamDone:
+		case <-ctx.Done():
+			return
+		}
+		status := websocket.StatusNormalClosure
+		late := time.NewTimer(hangUpAfter)
+		defer late.Stop()
+		select {
+		case <-late.C:
+		case <-s.drain.draining:
+			status = websocket.StatusServiceRestart
+		case <-ctx.Done():
+			return
 		}
 		flushed := make(chan struct{})
 		if !sendMessage(outgoingMessage{flushed: flushed}) {
@@ -716,7 +726,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		}
 		select {
 		case <-flushed:
-			_ = conn.Close(websocket.StatusServiceRestart, "")
+			_ = conn.Close(status, "")
 		case <-ctx.Done():
 		}
 	}()
@@ -789,6 +799,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	}()
 
 	// Pings are answered inside conn.Read, so they start with the read loop.
+	// Anything the client sends shows that it is there: on a slow network the
+	// answer waits behind the audio.
+	var lastHeard atomic.Int64
 	go func() {
 		every := time.NewTicker(clientPingEvery)
 		defer every.Stop()
@@ -798,9 +811,13 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				return
 			case <-every.C:
 			}
+			asked := time.Now()
 			pingCtx, pingCancel := context.WithTimeout(ctx, clientPingWait)
 			err := conn.Ping(pingCtx)
 			pingCancel()
+			if err != nil && ctx.Err() == nil && lastHeard.Load() > asked.UnixNano() {
+				continue
+			}
 			if err != nil {
 				if ctx.Err() == nil {
 					s.logError(start.SessionID, direction, "client_gone", "", "")
@@ -817,6 +834,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		if err != nil {
 			return
 		}
+		lastHeard.Store(time.Now().UnixNano())
 		switch messageType {
 		case websocket.MessageBinary:
 			if finished || len(payload) != PCMFrameBytes {

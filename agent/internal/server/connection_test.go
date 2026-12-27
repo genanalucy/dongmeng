@@ -121,3 +121,35 @@ func TestLongTranslationIsHandedOver(t *testing.T) {
 		t.Fatalf("frames %d, finishes %d", len(session.audio), session.finishCalls)
 	}
 }
+
+// On a slow network the answer to a ping waits behind the audio.
+func TestTalkingClientStaysWithoutAnsweringPings(t *testing.T) {
+	shorten(t, &clientPingEvery, 20*time.Millisecond)
+	shorten(t, &clientPingWait, 50*time.Millisecond)
+	provider := &slowProvider{}
+	_, url := drainFixture(t, provider)
+	conn := speak(t, url, 1)
+	for range 50 { // nothing reads, so nothing answers
+		if err := conn.Write(context.Background(), websocket.MessageBinary, make([]byte, PCMFrameBytes)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	session := provider.sessions[0]
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed || len(session.audio) < 45 {
+		t.Fatalf("closed %v after %d frames", session.closed, len(session.audio))
+	}
+}
+
+// A client that ignores the last event does not keep its seat.
+func TestServerHangsUpWhenTheClientDoesNot(t *testing.T) {
+	shorten(t, &hangUpAfter, 50*time.Millisecond)
+	_, url := drainFixture(t, brokenProvider{})
+	conn := speak(t, url, 1)
+	if event := readEvent(t, conn); event.Type != "error" {
+		t.Fatalf("event = %#v", event)
+	}
+	expectConnectionClosed(t, conn)
+}
