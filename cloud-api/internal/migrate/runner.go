@@ -25,6 +25,14 @@ const (
 	ledgerTable           = "schema_migrations"
 	migrationAdvisoryLock = int64(402860951630942811)
 	migrationLockRetry    = 200 * time.Millisecond
+
+	// A schema change that waits for a table makes every later query on that
+	// table wait behind it. So it gives up after migrationTableLockWait, lets
+	// the queue drain for migrationTableLockPause, and tries again.
+	migrationTableLockWait     = time.Second
+	migrationTableLockPause    = 3 * time.Second
+	migrationTableLockAttempts = 12
+	lockNotAvailable           = "55P03"
 )
 
 var (
@@ -419,11 +427,29 @@ func apply(ctx context.Context, connection *pgxpool.Conn, ledger, schema string,
 	if err != nil {
 		return err
 	}
+	for attempt := 1; ; attempt++ {
+		err := applyInTransaction(ctx, connection, ledger, sql, candidate)
+		var failure *databaseFailure
+		if attempt == migrationTableLockAttempts || !errors.As(err, &failure) || failure.SQLState != lockNotAvailable {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(migrationTableLockPause):
+		}
+	}
+}
+
+func applyInTransaction(ctx context.Context, connection *pgxpool.Conn, ledger, sql string, candidate migration) error {
 	transaction, err := connection.Begin(ctx)
 	if err != nil {
 		return databaseFailureFor("runner.begin-transactional-migration", err)
 	}
 	defer func() { _ = transaction.Rollback(ctx) }()
+	if _, err := transaction.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = %d", migrationTableLockWait.Milliseconds())); err != nil {
+		return databaseFailureFor("runner.set-lock-timeout", err)
+	}
 	if _, err := transaction.Exec(ctx, sql); err != nil {
 		return databaseFailureFor("runner.execute-transactional-migration", err)
 	}

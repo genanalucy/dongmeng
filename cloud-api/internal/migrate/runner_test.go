@@ -530,6 +530,65 @@ func TestRunSerializesAndRecoversDedicatedPostgresMigrations(t *testing.T) {
 	}
 }
 
+// A backup or a long report can hold a table for minutes. The migration waits
+// for it, but must not make everyone else wait with it.
+func TestRunDoesNotBlockQueriesWhileItWaitsForABusyTable(t *testing.T) {
+	dsn := isolatedTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, schema := openMigrationTestSchema(t, ctx, dsn)
+	table := schema + ".events"
+	if err := Run(ctx, Config{DatabaseURL: dsn, Schema: schema, Directory: writeMigrations(t, map[string]string{
+		"000001_events.up.sql": "CREATE TABLE events(id integer);\n",
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	config := Config{DatabaseURL: dsn, Schema: schema, Directory: writeMigrations(t, map[string]string{
+		"000001_events.up.sql": "CREATE TABLE events(id integer);\n",
+		"000002_name.up.sql":   "BEGIN;\nALTER TABLE events ADD COLUMN name text;\nCOMMIT;\n",
+	})}
+	backup, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal("begin the long reader")
+	}
+	if _, err := backup.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS SHARE MODE"); err != nil {
+		t.Fatal("hold the table")
+	}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, config) }()
+	client, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal("connect the second client")
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+	// Long enough to meet the migration both waiting and pausing.
+	var slowest time.Duration
+	for started := time.Now(); time.Since(started) < 2*(migrationTableLockWait+migrationTableLockPause); time.Sleep(100 * time.Millisecond) {
+		asked := time.Now()
+		if _, err := client.Exec(ctx, "INSERT INTO "+table+"(id) VALUES (1)"); err != nil {
+			t.Fatal("a client could not write while the migration waited")
+		}
+		slowest = max(slowest, time.Since(asked))
+	}
+	if slowest > migrationTableLockWait+time.Second {
+		t.Fatalf("a client waited %v behind the migration", slowest)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the migration did not wait for the table: %v", err)
+	default:
+	}
+	if err := backup.Rollback(ctx); err != nil {
+		t.Fatal("release the table")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("migration failed after the table was free: %v", err)
+	}
+	if _, err := client.Exec(ctx, "SELECT name FROM "+table+" LIMIT 1"); err != nil {
+		t.Fatal("the column is missing")
+	}
+}
+
 // Runners that start together must all succeed, although the repository's
 // migrations build indexes concurrently.
 func TestRunnersThatStartTogetherAllSucceed(t *testing.T) {
