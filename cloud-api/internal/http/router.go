@@ -174,6 +174,8 @@ func NewRouter(options RouterOptions) http.Handler {
 		r.Get("/api/v1/account/identity", api.accountIdentityProfile)
 		r.Patch("/api/v1/account/identity", api.accountIdentity)
 		r.Get("/api/v1/account/storage", api.accountStorage)
+		r.Get("/api/v1/account/preferences", api.preferences)
+		r.Put("/api/v1/account/preferences", api.savePreferences)
 		r.Delete("/api/v1/account", api.deleteAccount)
 		r.Get("/api/v1/entitlements/current", api.entitlement)
 		r.Post("/api/v1/redemptions", api.redeem)

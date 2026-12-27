@@ -75,6 +75,7 @@ func (p *Postgres) DeleteAccount(ctx context.Context, x domain.DeleteAccountPara
 			`DELETE FROM email_sign_in_codes WHERE email=(SELECT email FROM users WHERE id=$1)`,
 			`DELETE FROM apple_identities WHERE user_id=$1`,
 			`DELETE FROM feedback_messages WHERE user_id=$1`,
+			`DELETE FROM translation_preferences WHERE user_id=$1`,
 		} {
 			if _, err := t.Exec(ctx, statement, x.UserID); err != nil {
 				return storeErr(err)
