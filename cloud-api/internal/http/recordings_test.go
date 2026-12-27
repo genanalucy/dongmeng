@@ -143,6 +143,10 @@ func (s *recordingContractStore) RecordingFileRemoved(_ context.Context, id uuid
 	return nil
 }
 
+func (s *recordingContractStore) ApplyHistoryOperations(ctx context.Context, values []domain.HistoryOperationParams) ([]int64, error) {
+	return applyEach(ctx, values, s.ApplyHistoryOperation)
+}
+
 func (s *recordingContractStore) ApplyHistoryOperation(_ context.Context, x domain.HistoryOperationParams) (int64, error) {
 	s.deletedSessions[x.SessionID] = true
 	for _, row := range s.rows {

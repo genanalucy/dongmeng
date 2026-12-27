@@ -32,6 +32,23 @@ type historyContractStore struct {
 	reads    int // record queries, to catch one query per change
 }
 
+func (s *historyContractStore) ApplyHistoryOperations(ctx context.Context, values []domain.HistoryOperationParams) ([]int64, error) {
+	return applyEach(ctx, values, s.ApplyHistoryOperation)
+}
+
+// applyEach stops at the first refusal, like the real store.
+func applyEach(ctx context.Context, values []domain.HistoryOperationParams, apply func(context.Context, domain.HistoryOperationParams) (int64, error)) ([]int64, error) {
+	cursors := []int64{}
+	for _, value := range values {
+		cursor, err := apply(ctx, value)
+		if err != nil {
+			return cursors, err
+		}
+		cursors = append(cursors, cursor)
+	}
+	return cursors, nil
+}
+
 func (s *historyContractStore) ApplyHistoryOperation(_ context.Context, value domain.HistoryOperationParams) (int64, error) {
 	if s.err != nil {
 		return 0, s.err
@@ -211,6 +228,10 @@ func TestARefusedPushNamesTheOperation(t *testing.T) {
 		var answer errorResponse
 		if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != test.want || answer.OperationID != test.id || answer.RequestID == "" {
 			t.Errorf("%s = %d %s", test.name, response.Code, response.Body)
+		}
+		// What came before a malformed operation still counts.
+		if test.err == nil && len(store.applied) != 1 {
+			t.Errorf("%s applied %d operations", test.name, len(store.applied))
 		}
 	}
 }

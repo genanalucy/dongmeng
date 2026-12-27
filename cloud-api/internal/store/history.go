@@ -261,148 +261,259 @@ func (p *Postgres) DeleteHistorySession(ctx context.Context, user, id uuid.UUID,
 	})
 }
 
-// ApplyHistoryOperation atomically applies one owner mutation, writes its
-// ordered change record, and remembers the operation UUID. Tombstones are
-// retained so an offline upsert can never resurrect a deleted session.
+// ApplyHistoryOperation applies one owner mutation. See ApplyHistoryOperations.
 func (p *Postgres) ApplyHistoryOperation(ctx context.Context, x domain.HistoryOperationParams) (int64, error) {
-	if !validHistoryOperation(x) {
-		return 0, domain.ErrInvalid
+	cursors, err := p.ApplyHistoryOperations(ctx, []domain.HistoryOperationParams{x})
+	if err != nil {
+		return 0, err
 	}
-	var cursor int64
+	return cursors[0], nil
+}
+
+// ApplyHistoryOperations applies one user's mutations in order, writes their
+// ordered change records, and remembers the operation UUIDs. Tombstones are
+// retained so an offline upsert can never resurrect a deleted session.
+//
+// Everything runs in one transaction, so a push of a hundred operations locks,
+// counts and commits once instead of a hundred times. It stops at the first
+// operation that is refused: those before it are kept, and their cursors are
+// returned together with the refusal. After any other error nothing is kept.
+func (p *Postgres) ApplyHistoryOperations(ctx context.Context, operations []domain.HistoryOperationParams) ([]int64, error) {
+	if len(operations) == 0 {
+		return nil, domain.ErrInvalid
+	}
+	user := operations[0].UserID
+	if !validHistoryOperation(operations[0]) {
+		return nil, domain.ErrInvalid
+	}
+	batch := historyBatch{user: user}
+	var refusal error
 	err := p.tx(ctx, func(t pgx.Tx) error {
-		if err := lockHistoryUser(ctx, t, x.UserID); err != nil {
+		if err := lockHistoryUser(ctx, t, user); err != nil {
 			return err
 		}
-		// The request was authorized once, but a push applies many operations.
 		// Anything written after an account deletion would never be cleared.
-		if err := accountOpen(ctx, t, x.UserID); err != nil {
+		// The lock keeps the answer true for the whole push.
+		if err := accountOpen(ctx, t, user); err != nil {
 			return err
 		}
-		var existingUser uuid.UUID
-		err := t.QueryRow(ctx, `SELECT user_id FROM history_operations WHERE operation_id=$1`, x.OperationID).Scan(&existingUser)
-		if err == nil {
-			if existingUser != x.UserID {
-				return domain.ErrNotFound
+		for _, x := range operations {
+			err := batch.apply(ctx, t, x)
+			if historyRefusal(err) {
+				refusal = err
+				break
 			}
-			return t.QueryRow(ctx, `SELECT cursor FROM history_operations WHERE operation_id=$1`, x.OperationID).Scan(&cursor)
-		}
-		if !errors.Is(storeErr(err), domain.ErrNotFound) {
-			return storeErr(err)
-		}
-		now := x.Now.UTC()
-		var actionTurn any
-		if x.TurnID != nil {
-			actionTurn = *x.TurnID
-		}
-		switch x.Kind {
-		case "turn.upsert":
-			var owner uuid.UUID
-			err := t.QueryRow(ctx, `SELECT user_id FROM history_sessions WHERE id=$1 FOR UPDATE`, x.SessionID).Scan(&owner)
-			if err != nil && !errors.Is(storeErr(err), domain.ErrNotFound) {
-				return storeErr(err)
-			}
-			if err == nil && owner != x.UserID {
-				return domain.ErrNotFound
-			}
-			if err == nil {
-				var deleted *time.Time
-				if err := t.QueryRow(ctx, `SELECT deleted_at FROM history_sessions WHERE id=$1`, x.SessionID).Scan(&deleted); err != nil {
-					return storeErr(err)
-				}
-				if deleted != nil {
-					return domain.ErrConflict
-				}
-			} else {
-				var live int
-				if err := t.QueryRow(ctx, `SELECT count(*) FROM history_sessions WHERE user_id=$1 AND deleted_at IS NULL`, x.UserID).Scan(&live); err != nil {
-					return storeErr(err)
-				}
-				if live >= domain.HistoryMaxLiveSessions {
-					return domain.ErrHistoryLimitExceeded
-				}
-				if _, err := t.Exec(ctx, `INSERT INTO history_sessions(id,user_id,created_at) VALUES($1,$2,$3)`, x.SessionID, x.UserID, now); err != nil {
-					return storeErr(err)
-				}
-			}
-			var existingSession uuid.UUID
-			err = t.QueryRow(ctx, `SELECT session_id FROM history_turns WHERE id=$1`, *x.TurnID).Scan(&existingSession)
-			if err == nil {
-				if existingSession != x.SessionID {
-					return domain.ErrConflict
-				}
-			} else if errors.Is(storeErr(err), domain.ErrNotFound) {
-				var live int
-				if err := t.QueryRow(ctx, `SELECT count(*) FROM history_turns WHERE user_id=$1 AND deleted_at IS NULL`, x.UserID).Scan(&live); err != nil {
-					return storeErr(err)
-				}
-				if live >= domain.HistoryMaxLiveTurns {
-					return domain.ErrHistoryLimitExceeded
-				}
-				if _, err := t.Exec(ctx, `INSERT INTO history_turns(id,user_id,session_id,key_version,nonce,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, *x.TurnID, x.UserID, x.SessionID, x.KeyVersion, x.Nonce, x.Ciphertext, now); err != nil {
-					return storeErr(err)
-				}
-			} else {
-				return storeErr(err)
-			}
-		case "session.delete":
-			var owner uuid.UUID
-			err := t.QueryRow(ctx, `SELECT user_id FROM history_sessions WHERE id=$1 FOR UPDATE`, x.SessionID).Scan(&owner)
-			if err == nil && owner != x.UserID {
-				return domain.ErrNotFound
-			}
-			if err != nil && !errors.Is(storeErr(err), domain.ErrNotFound) {
-				return storeErr(err)
-			}
-			if errors.Is(storeErr(err), domain.ErrNotFound) {
-				if _, err := t.Exec(ctx, `INSERT INTO history_sessions(id,user_id,created_at,deleted_at) VALUES($1,$2,$3,$3)`, x.SessionID, x.UserID, now); err != nil {
-					return storeErr(err)
-				}
-			} else {
-				if _, err := t.Exec(ctx, `UPDATE history_turns SET nonce=NULL,ciphertext=NULL,deleted_at=COALESCE(deleted_at,GREATEST($3::timestamptz,created_at)) WHERE session_id=$1 AND user_id=$2 AND deleted_at IS NULL`, x.SessionID, x.UserID, now); err != nil {
-					return storeErr(err)
-				}
-				if _, err := t.Exec(ctx, `UPDATE history_sessions SET title_key_version=NULL,title_nonce=NULL,title_ciphertext=NULL,title_updated_at=NULL,project_id=NULL,deleted_at=COALESCE(deleted_at,GREATEST($3::timestamptz,created_at)) WHERE id=$1 AND user_id=$2`, x.SessionID, x.UserID, now); err != nil {
-					return storeErr(err)
-				}
-			}
-			if err := tombstoneSessionRecordings(ctx, t, x.UserID, x.SessionID, now); err != nil {
-				return err
-			}
-		case "title.patch":
-			var deleted *time.Time
-			err := t.QueryRow(ctx, `SELECT deleted_at FROM history_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE`, x.SessionID, x.UserID).Scan(&deleted)
 			if err != nil {
-				return storeErr(err)
-			}
-			if deleted != nil {
-				return domain.ErrConflict
-			}
-			if _, err := t.Exec(ctx, `UPDATE history_sessions SET title_key_version=$3,title_nonce=$4,title_ciphertext=$5,title_updated_at=$6 WHERE id=$1 AND user_id=$2`, x.SessionID, x.UserID, x.KeyVersion, x.TitleNonce, x.TitleCiphertext, now); err != nil {
-				return storeErr(err)
-			}
-		case domain.HistoryProjectUpsert, domain.HistoryProjectDelete:
-			if err := applyHistoryProject(ctx, t, x, now); err != nil {
-				return err
-			}
-		case domain.HistorySessionMove:
-			if err := moveHistorySession(ctx, t, x); err != nil {
 				return err
 			}
 		}
-		var actionSession, actionProject any
-		if x.SessionID != uuid.Nil {
-			actionSession = x.SessionID
+		return batch.dropSupersededChanges(ctx, t)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return batch.cursors, refusal
+}
+
+// historyRefusal reports whether err is a verdict on one operation, as opposed
+// to a failure of the database or the account. applyOne reaches every such
+// verdict before its first write, so what was applied earlier can be kept. A
+// constraint violation also reads as a conflict, but it aborts the transaction
+// and then the commit fails.
+func historyRefusal(err error) bool {
+	for _, refusal := range []error{domain.ErrInvalid, domain.ErrNotFound, domain.ErrConflict, domain.ErrHistoryLimitExceeded} {
+		if errors.Is(err, refusal) {
+			return true
 		}
-		if x.ProjectID != nil {
-			actionProject = *x.ProjectID
-		}
-		if err := t.QueryRow(ctx, `INSERT INTO history_changes(user_id,session_id,turn_id,project_id,action,created_at) VALUES($1,$2,$3,$4,$5,$6) RETURNING cursor`, x.UserID, actionSession, actionTurn, actionProject, x.Kind, now).Scan(&cursor); err != nil {
+	}
+	return false
+}
+
+// historyBatch is the state of one ApplyHistoryOperations transaction. The live
+// totals are counted when a cap first needs them and then kept up to date;
+// they stay right because the per-user lock is held.
+type historyBatch struct {
+	user                    uuid.UUID
+	cursors                 []int64
+	liveSessions, liveTurns *int
+	deletedSessions         []uuid.UUID
+	deleteCursors           []int64
+}
+
+// below refuses one more record when the user already has limit live ones.
+func (b *historyBatch) below(ctx context.Context, t pgx.Tx, live **int, table string, limit int) error {
+	if *live == nil {
+		var count int
+		if err := t.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE user_id=$1 AND deleted_at IS NULL`, b.user).Scan(&count); err != nil {
 			return storeErr(err)
 		}
-		_, err = t.Exec(ctx, `INSERT INTO history_operations(operation_id,user_id,cursor,created_at) VALUES($1,$2,$3,$4)`, x.OperationID, x.UserID, cursor, now)
+		*live = &count
+	}
+	if **live >= limit {
+		return domain.ErrHistoryLimitExceeded
+	}
+	return nil
+}
+
+// dropSupersededChanges removes the older changes of the sessions deleted in
+// this push. A reader at an older cursor would find only tombstones behind
+// them, and the deletion's own change already says everything: clients remove
+// the whole session on it. Without this, deleted history would be sent to
+// every new device for as long as the account exists.
+func (b *historyBatch) dropSupersededChanges(ctx context.Context, t pgx.Tx) error {
+	if len(b.deletedSessions) == 0 {
+		return nil
+	}
+	last := b.deleteCursors[len(b.deleteCursors)-1]
+	_, err := t.Exec(ctx, `DELETE FROM history_changes WHERE user_id=$1 AND cursor<$2 AND session_id=ANY($3) AND cursor<>ALL($4)`, b.user, last, b.deletedSessions, b.deleteCursors)
+	return storeErr(err)
+}
+
+func (b *historyBatch) apply(ctx context.Context, t pgx.Tx, x domain.HistoryOperationParams) error {
+	if x.UserID != b.user || !validHistoryOperation(x) {
+		return domain.ErrInvalid
+	}
+	cursor, err := b.applyOne(ctx, t, x)
+	if err == nil {
+		b.cursors = append(b.cursors, cursor)
+	}
+	return err
+}
+
+func (b *historyBatch) applyOne(ctx context.Context, t pgx.Tx, x domain.HistoryOperationParams) (int64, error) {
+	var existingUser uuid.UUID
+	var cursor int64
+	err := t.QueryRow(ctx, `SELECT user_id,cursor FROM history_operations WHERE operation_id=$1`, x.OperationID).Scan(&existingUser, &cursor)
+	if err == nil {
+		if existingUser != x.UserID {
+			return 0, domain.ErrNotFound
+		}
+		return cursor, nil
+	}
+	if !errors.Is(storeErr(err), domain.ErrNotFound) {
+		return 0, storeErr(err)
+	}
+	now := x.Now.UTC()
+	var actionTurn any
+	if x.TurnID != nil {
+		actionTurn = *x.TurnID
+	}
+	switch x.Kind {
+	case domain.HistoryTurnUpsert:
+		if err := b.upsertTurn(ctx, t, x, now); err != nil {
+			return 0, err
+		}
+	case domain.HistorySessionDelete:
+		var owner uuid.UUID
+		err := t.QueryRow(ctx, `SELECT user_id FROM history_sessions WHERE id=$1 FOR UPDATE`, x.SessionID).Scan(&owner)
+		if err == nil && owner != x.UserID {
+			return 0, domain.ErrNotFound
+		}
+		if err != nil && !errors.Is(storeErr(err), domain.ErrNotFound) {
+			return 0, storeErr(err)
+		}
+		if errors.Is(storeErr(err), domain.ErrNotFound) {
+			if _, err := t.Exec(ctx, `INSERT INTO history_sessions(id,user_id,created_at,deleted_at) VALUES($1,$2,$3,$3)`, x.SessionID, x.UserID, now); err != nil {
+				return 0, storeErr(err)
+			}
+		} else {
+			if _, err := t.Exec(ctx, `UPDATE history_turns SET nonce=NULL,ciphertext=NULL,deleted_at=COALESCE(deleted_at,GREATEST($3::timestamptz,created_at)) WHERE session_id=$1 AND user_id=$2 AND deleted_at IS NULL`, x.SessionID, x.UserID, now); err != nil {
+				return 0, storeErr(err)
+			}
+			if _, err := t.Exec(ctx, `UPDATE history_sessions SET title_key_version=NULL,title_nonce=NULL,title_ciphertext=NULL,title_updated_at=NULL,project_id=NULL,deleted_at=COALESCE(deleted_at,GREATEST($3::timestamptz,created_at)) WHERE id=$1 AND user_id=$2`, x.SessionID, x.UserID, now); err != nil {
+				return 0, storeErr(err)
+			}
+		}
+		if err := tombstoneSessionRecordings(ctx, t, x.UserID, x.SessionID, now); err != nil {
+			return 0, err
+		}
+	case domain.HistoryTitlePatch:
+		var deleted *time.Time
+		err := t.QueryRow(ctx, `SELECT deleted_at FROM history_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE`, x.SessionID, x.UserID).Scan(&deleted)
+		if err != nil {
+			return 0, storeErr(err)
+		}
+		if deleted != nil {
+			return 0, domain.ErrConflict
+		}
+		if _, err := t.Exec(ctx, `UPDATE history_sessions SET title_key_version=$3,title_nonce=$4,title_ciphertext=$5,title_updated_at=$6 WHERE id=$1 AND user_id=$2`, x.SessionID, x.UserID, x.KeyVersion, x.TitleNonce, x.TitleCiphertext, now); err != nil {
+			return 0, storeErr(err)
+		}
+	case domain.HistoryProjectUpsert, domain.HistoryProjectDelete:
+		if err := applyHistoryProject(ctx, t, x, now); err != nil {
+			return 0, err
+		}
+	case domain.HistorySessionMove:
+		if err := moveHistorySession(ctx, t, x); err != nil {
+			return 0, err
+		}
+	}
+	var actionSession, actionProject any
+	if x.SessionID != uuid.Nil {
+		actionSession = x.SessionID
+	}
+	if x.ProjectID != nil {
+		actionProject = *x.ProjectID
+	}
+	if err := t.QueryRow(ctx, `INSERT INTO history_changes(user_id,session_id,turn_id,project_id,action,created_at) VALUES($1,$2,$3,$4,$5,$6) RETURNING cursor`, x.UserID, actionSession, actionTurn, actionProject, x.Kind, now).Scan(&cursor); err != nil {
+		return 0, storeErr(err)
+	}
+	if x.Kind == domain.HistorySessionDelete {
+		b.liveSessions, b.liveTurns = nil, nil
+		b.deletedSessions = append(b.deletedSessions, x.SessionID)
+		b.deleteCursors = append(b.deleteCursors, cursor)
+	}
+	_, err = t.Exec(ctx, `INSERT INTO history_operations(operation_id,user_id,cursor,created_at) VALUES($1,$2,$3,$4)`, x.OperationID, x.UserID, cursor, now)
+	return cursor, storeErr(err)
+}
+
+// upsertTurn stores a turn, and its session with the first one. Everything that
+// can refuse it is checked before either is written.
+func (b *historyBatch) upsertTurn(ctx context.Context, t pgx.Tx, x domain.HistoryOperationParams, now time.Time) error {
+	var owner uuid.UUID
+	var deleted *time.Time
+	err := t.QueryRow(ctx, `SELECT user_id,deleted_at FROM history_sessions WHERE id=$1 FOR UPDATE`, x.SessionID).Scan(&owner, &deleted)
+	newSession := errors.Is(storeErr(err), domain.ErrNotFound)
+	switch {
+	case err != nil && !newSession:
 		return storeErr(err)
-	})
-	return cursor, err
+	case !newSession && owner != x.UserID:
+		return domain.ErrNotFound
+	case deleted != nil:
+		return domain.ErrConflict
+	}
+	var existingSession uuid.UUID
+	err = t.QueryRow(ctx, `SELECT session_id FROM history_turns WHERE id=$1`, *x.TurnID).Scan(&existingSession)
+	newTurn := errors.Is(storeErr(err), domain.ErrNotFound)
+	switch {
+	case err != nil && !newTurn:
+		return storeErr(err)
+	case !newTurn && existingSession != x.SessionID:
+		return domain.ErrConflict
+	}
+	// A turn cannot exist without its session, so a known turn needs no write.
+	if !newTurn {
+		return nil
+	}
+	if newSession {
+		if err := b.below(ctx, t, &b.liveSessions, "history_sessions", domain.HistoryMaxLiveSessions); err != nil {
+			return err
+		}
+	}
+	if err := b.below(ctx, t, &b.liveTurns, "history_turns", domain.HistoryMaxLiveTurns); err != nil {
+		return err
+	}
+	if newSession {
+		if _, err := t.Exec(ctx, `INSERT INTO history_sessions(id,user_id,created_at) VALUES($1,$2,$3)`, x.SessionID, x.UserID, now); err != nil {
+			return storeErr(err)
+		}
+		*b.liveSessions++
+	}
+	if _, err := t.Exec(ctx, `INSERT INTO history_turns(id,user_id,session_id,key_version,nonce,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, *x.TurnID, x.UserID, x.SessionID, x.KeyVersion, x.Nonce, x.Ciphertext, now); err != nil {
+		return storeErr(err)
+	}
+	*b.liveTurns++
+	return nil
 }
 
 func (p *Postgres) ListHistoryChanges(ctx context.Context, user uuid.UUID, after int64, limit int) ([]domain.HistoryChange, error) {

@@ -46,17 +46,33 @@ func (a api) historyPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := current(r)
-	cursors := make([]int64, 0, len(request.Operations))
+	// A malformed operation is refused like any other: those before it count.
+	operations := make([]domain.HistoryOperationParams, 0, len(request.Operations))
+	var malformed error
 	for _, operation := range request.Operations {
-		cursor, err := a.applyHistoryOperation(r.Context(), p.id, operation)
+		params, err := a.historyOperationParams(p.id, operation)
 		if err != nil {
-			historyPushError(w, r, err, operation.OperationID)
-			return
+			malformed = err
+			break
 		}
-		cursors = append(cursors, cursor)
+		operations = append(operations, params)
+	}
+	cursors, err := []int64{}, error(nil)
+	if len(operations) > 0 {
+		cursors, err = a.store.ApplyHistoryOperations(r.Context(), operations)
+	}
+	for _, operation := range operations[:len(cursors)] {
 		if operation.Kind == domain.HistorySessionDelete {
 			a.wakeRecordingCleaner()
+			break
 		}
+	}
+	if err == nil {
+		err = malformed
+	}
+	if err != nil {
+		historyPushError(w, r, err, request.Operations[len(cursors)].OperationID)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cursors": cursors})
 }
@@ -73,91 +89,93 @@ func historyPushError(w http.ResponseWriter, r *http.Request, err error, operati
 	writeJSON(w, status, errorResponse{Error: code, RequestID: RequestIDFromContext(r.Context()), OperationID: operationID})
 }
 
-func (a api) applyHistoryOperation(ctx context.Context, user uuid.UUID, operation historyOperationRequest) (int64, error) {
+// historyOperationParams checks one pushed operation and seals its content.
+func (a api) historyOperationParams(user uuid.UUID, operation historyOperationRequest) (domain.HistoryOperationParams, error) {
+	var none domain.HistoryOperationParams
 	operationID, ok := strictUUID(operation.OperationID)
 	if !ok {
-		return 0, domain.ErrInvalid
+		return none, domain.ErrInvalid
 	}
 	params := domain.HistoryOperationParams{OperationID: operationID, UserID: user, Kind: operation.Kind, Now: a.now().UTC()}
 	projectKind := operation.Kind == domain.HistoryProjectUpsert || operation.Kind == domain.HistoryProjectDelete
 	if projectKind {
 		// Project operations name only a project.
 		if operation.SessionID != "" || operation.TurnID != "" {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 	} else {
 		sessionID, ok := strictUUID(operation.SessionID)
 		if !ok {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		params.SessionID = sessionID
 	}
 	if operation.ProjectID != "" {
 		projectID, ok := strictUUID(operation.ProjectID)
 		if !ok || !(projectKind || operation.Kind == domain.HistorySessionMove) {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		params.ProjectID = &projectID
 	} else if projectKind {
-		return 0, domain.ErrInvalid
+		return none, domain.ErrInvalid
 	}
 	sessionID := params.SessionID
 	switch operation.Kind {
 	case "turn.upsert":
 		turnID, ok := strictUUID(operation.TurnID)
 		if !ok {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		plaintext, ok := historyPayload(operation.Payload)
 		if !ok {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		nonce, ciphertext, err := a.historyCipher.SealTurn(user, sessionID, turnID, plaintext)
 		if err != nil {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		params.TurnID, params.KeyVersion, params.Nonce, params.Ciphertext = &turnID, a.historyCipher.KeyVersion(), nonce, ciphertext
 	case "session.delete":
 		if operation.TurnID != "" || operation.Payload != "" {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 	case "title.patch":
 		if operation.TurnID != "" {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		plaintext, ok := historyPayload(operation.Payload)
 		if !ok {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		// A deterministic UUID domain-separates title ciphertext from every
 		// turn while retaining the same authenticated encryption primitive.
 		titleID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("dngmeng-history-title:"+sessionID.String()))
 		nonce, ciphertext, err := a.historyCipher.SealTurn(user, sessionID, titleID, plaintext)
 		if err != nil {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		params.KeyVersion, params.TitleNonce, params.TitleCiphertext = a.historyCipher.KeyVersion(), nonce, ciphertext
 	case domain.HistoryProjectUpsert:
 		if operation.TurnID != "" {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		plaintext, ok := historyPayload(operation.Payload)
 		if !ok {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		nonce, ciphertext, err := a.historyCipher.SealTurn(user, *params.ProjectID, historyProjectDocumentID(*params.ProjectID), plaintext)
 		if err != nil {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 		params.KeyVersion, params.Nonce, params.Ciphertext = a.historyCipher.KeyVersion(), nonce, ciphertext
 	case domain.HistoryProjectDelete, domain.HistorySessionMove:
 		if operation.TurnID != "" || operation.Payload != "" {
-			return 0, domain.ErrInvalid
+			return none, domain.ErrInvalid
 		}
 	default:
-		return 0, domain.ErrInvalid
+		return none, domain.ErrInvalid
 	}
-	return a.store.ApplyHistoryOperation(ctx, params)
+	return params, nil
 }
 
 // historyProjectDocumentID domain-separates a project's sealed document from

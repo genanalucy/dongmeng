@@ -173,6 +173,11 @@ type HistoryStore interface {
 	ListHistoryTurns(context.Context, uuid.UUID, uuid.UUID, int, int) ([]EncryptedTurn, error)
 	DeleteHistorySession(context.Context, uuid.UUID, uuid.UUID, time.Time) error
 	ApplyHistoryOperation(context.Context, HistoryOperationParams) (int64, error)
+	// ApplyHistoryOperations applies one user's operations in order and stops at
+	// the first that is refused. It returns the cursors of those applied, so with
+	// an error the refused operation is the one at len(cursors). A failure that
+	// is not about one operation applies nothing and returns no cursors.
+	ApplyHistoryOperations(context.Context, []HistoryOperationParams) ([]int64, error)
 	ListHistoryChanges(context.Context, uuid.UUID, int64, int) ([]HistoryChange, error)
 	// The IncludingDeleted reads load one user's records by id, tombstones
 	// included. An id that is unknown or belongs to someone else is absent.
