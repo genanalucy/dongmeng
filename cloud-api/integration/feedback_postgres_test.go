@@ -35,7 +35,7 @@ func TestFeedbackStoreLifecycle(t *testing.T) {
 		return n
 	}
 
-	// One that is past its time goes when the next one arrives.
+	// One that is past its time goes with the hourly clean-up.
 	if err := f.db.CreateFeedbackMessage(f.ctx, message(other, f.now.Add(-domain.FeedbackRetention-time.Hour))); err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +44,9 @@ func TestFeedbackStoreLifecycle(t *testing.T) {
 		if err := f.db.CreateFeedbackMessage(f.ctx, first); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := f.db.PruneFeedbackMessages(f.ctx, f.now.Add(-domain.FeedbackRetention), 500); err != nil {
+		t.Fatal(err)
 	}
 	if count(user) != 1 || count(other) != 0 {
 		t.Fatalf("stored %d and %d", count(user), count(other))

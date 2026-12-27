@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"github.com/dngmeng/cloud-api/internal/domain"
 )
 
 // Refresh tokens live 30 days. A family is pruned once its last token has
@@ -18,14 +20,15 @@ const (
 	refreshPruneMaxBatches = 20
 )
 
-type refreshFamilyPruner interface {
+type pruner interface {
 	PruneDeadRefreshFamilies(ctx context.Context, cutoff time.Time, limit int) (int64, error)
+	PruneFeedbackMessages(ctx context.Context, cutoff time.Time, limit int) (int64, error)
 }
 
-// pruneRefreshTokens runs one pruning pass at start-up (after a minute) and
+// pruneExpired runs one pruning pass at start-up (after a minute) and
 // then every interval until ctx ends. Several instances may run it at once:
 // the delete is idempotent.
-func pruneRefreshTokens(ctx context.Context, store refreshFamilyPruner, logger *slog.Logger, now func() time.Time) {
+func pruneExpired(ctx context.Context, store pruner, logger *slog.Logger, now func() time.Time) {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 	for {
@@ -34,21 +37,20 @@ func pruneRefreshTokens(ctx context.Context, store refreshFamilyPruner, logger *
 			return
 		case <-timer.C:
 		}
-		pruneRefreshTokensOnce(ctx, store, logger, now())
+		pruneOnce(ctx, "expired refresh tokens", store.PruneDeadRefreshFamilies, logger, now().Add(-refreshPruneGrace))
+		pruneOnce(ctx, "old feedback", store.PruneFeedbackMessages, logger, now().Add(-domain.FeedbackRetention))
 		timer.Reset(refreshPruneInterval)
 	}
 }
 
-// pruneRefreshTokensOnce deletes dead families in batches; it returns the
-// number of rows deleted.
-func pruneRefreshTokensOnce(ctx context.Context, store refreshFamilyPruner, logger *slog.Logger, now time.Time) int64 {
+// pruneOnce deletes in batches; it returns the number of rows deleted.
+func pruneOnce(ctx context.Context, what string, prune func(context.Context, time.Time, int) (int64, error), logger *slog.Logger, cutoff time.Time) int64 {
 	var total int64
-	cutoff := now.Add(-refreshPruneGrace)
 	for batch := 0; batch < refreshPruneMaxBatches; batch++ {
-		deleted, err := store.PruneDeadRefreshFamilies(ctx, cutoff, refreshPruneBatch)
+		deleted, err := prune(ctx, cutoff, refreshPruneBatch)
 		if err != nil {
 			if ctx.Err() == nil {
-				logger.Warn("prune expired refresh tokens failed", "error", err)
+				logger.Warn("prune failed", "what", what, "error", err)
 			}
 			break
 		}
@@ -58,7 +60,7 @@ func pruneRefreshTokensOnce(ctx context.Context, store refreshFamilyPruner, logg
 		}
 	}
 	if total > 0 {
-		logger.Info("pruned expired refresh tokens", "rows", total)
+		logger.Info("pruned "+what, "rows", total)
 	}
 	return total
 }

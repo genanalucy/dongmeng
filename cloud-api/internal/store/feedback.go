@@ -24,9 +24,6 @@ func (p *Postgres) CreateFeedbackMessage(ctx context.Context, x domain.FeedbackM
 		if err := accountOpen(ctx, t, x.UserID); err != nil {
 			return err
 		}
-		if _, err := t.Exec(ctx, `DELETE FROM feedback_messages WHERE id IN (SELECT id FROM feedback_messages WHERE created_at<$1 ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, now.Add(-domain.FeedbackRetention)); err != nil {
-			return storeErr(err)
-		}
 		var owner uuid.UUID
 		err := t.QueryRow(ctx, `SELECT user_id FROM feedback_messages WHERE id=$1`, x.ID).Scan(&owner)
 		switch {
@@ -50,6 +47,15 @@ func (p *Postgres) CreateFeedbackMessage(ctx context.Context, x domain.FeedbackM
 			x.ID, x.UserID, x.Message, x.Diagnostics, x.Platform, x.AppVersion, now)
 		return storeErr(err)
 	})
+}
+
+// PruneFeedbackMessages deletes messages created before cutoff, at most limit.
+func (p *Postgres) PruneFeedbackMessages(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if cutoff.IsZero() || limit < 1 {
+		return 0, domain.ErrInvalid
+	}
+	tag, err := p.pool.Exec(ctx, `DELETE FROM feedback_messages WHERE id IN (SELECT id FROM feedback_messages WHERE created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`, cutoff.UTC(), limit)
+	return tag.RowsAffected(), storeErr(err)
 }
 
 func (p *Postgres) ListFeedbackMessages(ctx context.Context, limit, offset int) ([]domain.FeedbackMessage, error) {

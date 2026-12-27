@@ -147,8 +147,8 @@ func run(logger *slog.Logger) error {
 		},
 	}
 
-	// Nothing else deletes refresh tokens; see store.PruneDeadRefreshFamilies.
-	go pruneRefreshTokens(rootContext, database, logger, time.Now)
+	// Nothing else deletes these; see store.PruneDeadRefreshFamilies.
+	go pruneExpired(rootContext, database, logger, time.Now)
 
 	serveErrors := make(chan error, 1)
 	go func() {

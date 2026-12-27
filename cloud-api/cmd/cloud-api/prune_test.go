@@ -31,14 +31,14 @@ func (s *pruneStub) PruneDeadRefreshFamilies(_ context.Context, cutoff time.Time
 	return next, nil
 }
 
-func TestPruneRefreshTokensOnceDrainsBatchesWithGrace(t *testing.T) {
+func TestPruneOnceDrainsBatchesWithGrace(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	cutoff := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
 	stub := &pruneStub{results: []int64{900, 40}}
-	if total := pruneRefreshTokensOnce(context.Background(), stub, logger, now); total != 940 {
+	if total := pruneOnce(context.Background(), "rows", stub.PruneDeadRefreshFamilies, logger, cutoff); total != 940 {
 		t.Fatalf("total = %d", total)
 	}
-	if len(stub.cutoffs) != 3 || !stub.cutoffs[0].Equal(now.Add(-refreshPruneGrace)) {
+	if len(stub.cutoffs) != 3 || !stub.cutoffs[0].Equal(cutoff) {
 		t.Fatalf("cutoffs = %v", stub.cutoffs)
 	}
 
@@ -47,12 +47,12 @@ func TestPruneRefreshTokensOnceDrainsBatchesWithGrace(t *testing.T) {
 	for i := range busy.results {
 		busy.results[i] = refreshPruneBatch
 	}
-	pruneRefreshTokensOnce(context.Background(), busy, logger, now)
+	pruneOnce(context.Background(), "rows", busy.PruneDeadRefreshFamilies, logger, cutoff)
 	if len(busy.cutoffs) != refreshPruneMaxBatches {
 		t.Fatalf("batches = %d", len(busy.cutoffs))
 	}
 	failing := &pruneStub{err: errors.New("down")}
-	if total := pruneRefreshTokensOnce(context.Background(), failing, logger, now); total != 0 || len(failing.cutoffs) != 1 {
+	if total := pruneOnce(context.Background(), "rows", failing.PruneDeadRefreshFamilies, logger, cutoff); total != 0 || len(failing.cutoffs) != 1 {
 		t.Fatalf("failing pass = %d after %d calls", total, len(failing.cutoffs))
 	}
 }
