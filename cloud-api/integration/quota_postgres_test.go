@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/domain"
 	"github.com/dngmeng/cloud-api/internal/migrate"
 	"github.com/dngmeng/cloud-api/internal/store"
@@ -112,6 +113,102 @@ func TestUsageQuotaPersistence(t *testing.T) {
 	addSession(owner, trial, now.Add(-15*time.Minute))
 	if seconds, err := db.SpeechSeconds(ctx, owner, now.Add(-40*time.Minute), now); err != nil || seconds != 25+7+5 {
 		t.Fatalf("SpeechSeconds() = %d, %v, want 37", seconds, err)
+	}
+
+	// The statistics count the same seconds, with or without the client's
+	// report, and leave out the session nobody used.
+	unreported, unreportedJTI := addSession(owner, trial, now.Add(-12*time.Minute))
+	if err := db.RecordSessionAudio(ctx, owner, unreported, unreportedJTI, uuid.New(), 60, now); err != nil {
+		t.Fatalf("record unreported session: %v", err)
+	}
+	allowance, err := db.SpeechSeconds(ctx, owner, now.Add(-40*time.Minute), now)
+	if err != nil || allowance != 97 {
+		t.Fatalf("SpeechSeconds() = %d, %v, want 97", allowance, err)
+	}
+	stats, err := db.ListUsageStatsSessions(ctx, owner, now.Add(-40*time.Minute), now, 10)
+	if err != nil || len(stats) != 3 || int64(stats[0].AudioSeconds+stats[1].AudioSeconds+stats[2].AudioSeconds) != allowance {
+		t.Fatalf("stats sessions = %+v, %v", stats, err)
+	}
+	listed, err := db.ListUsageSessions(ctx, owner, domain.UsageSessionsFilter{Since: now.Add(-40 * time.Minute), Until: now, Limit: 10})
+	if err != nil || len(listed) != 3 || listed[0].SessionID != unreported || listed[0].AudioSeconds != 60 || listed[2].SessionID != metered || listed[2].AudioSeconds != 32 {
+		t.Fatalf("session list = %+v, %v", listed, err)
+	}
+	overview, err := db.AccountOverview(ctx, owner, now)
+	if err != nil || int64(overview.Usage.AudioSeconds) != allowance+500 || overview.Usage.SessionCount != 4 || overview.Usage.LastUsedAt == nil || !overview.Usage.LastUsedAt.Equal(now) {
+		t.Fatalf("overview usage = %+v, %v", overview.Usage, err)
+	}
+	if page, err := db.ListAccountUsage(ctx, owner, 10, 0); err != nil || len(page) != 5 || page[0].DurationSeconds != 60 || page[1].DurationSeconds != 0 {
+		t.Fatalf("usage page = %+v, %v", page, err)
+	}
+
+	// Extending keeps a running session alive up to the end of its plan and
+	// never revives one that is over.
+	expiry := func(session uuid.UUID) time.Time {
+		t.Helper()
+		var at time.Time
+		if err := raw.QueryRow(ctx, `SELECT expires_at FROM translation_sessions WHERE id=$1`, session).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at.UTC()
+	}
+	running, runningJTI := addSession(owner, trial, now.Add(-time.Minute))
+	if _, err := raw.Exec(ctx, `UPDATE translation_sessions SET ended_at=NULL WHERE id=ANY($1)`, []uuid.UUID{running, fallback}); err != nil {
+		t.Fatal(err)
+	}
+	extend := func(user, session, jti uuid.UUID, until time.Time) time.Time {
+		t.Helper()
+		if err := db.ExtendTranslationSession(ctx, user, session, jti, until, now); err != nil {
+			t.Fatal(err)
+		}
+		return expiry(session)
+	}
+	original, planEnd := expiry(running), now.Add(-time.Hour).Add(72*time.Hour)
+	if at := extend(other, running, runningJTI, now.Add(time.Hour)); !at.Equal(original) {
+		t.Fatalf("another user extended the session to %v", at)
+	}
+	if at := extend(owner, running, uuid.New(), now.Add(time.Hour)); !at.Equal(original) {
+		t.Fatalf("a wrong token extended the session to %v", at)
+	}
+	if at := extend(owner, running, runningJTI, now.Add(time.Hour)); !at.Equal(now.Add(time.Hour)) {
+		t.Fatalf("extended to %v", at)
+	}
+	if at := extend(owner, running, runningJTI, now.Add(time.Minute)); !at.Equal(now.Add(time.Hour)) {
+		t.Fatalf("shortened to %v", at)
+	}
+	if at := extend(owner, running, runningJTI, now.Add(1000*time.Hour)); !at.Equal(planEnd) {
+		t.Fatalf("extended past the plan to %v", at)
+	}
+	var fallbackJTI uuid.UUID
+	if err := raw.QueryRow(ctx, `SELECT jti FROM translation_sessions WHERE id=$1`, fallback).Scan(&fallbackJTI); err != nil {
+		t.Fatal(err)
+	}
+	for name, dead := range map[string][2]uuid.UUID{"expired": {fallback, fallbackJTI}, "ended": {unreported, unreportedJTI}} {
+		before := expiry(dead[0])
+		if at := extend(owner, dead[0], dead[1], now.Add(time.Hour)); !at.Equal(before) {
+			t.Fatalf("%s session was revived until %v", name, at)
+		}
+	}
+
+	// The whole path: one five-minute token, checked every second, translates
+	// for 40 minutes and stops within one TTL once the checks stop.
+	service := auth.AuthorizationService{Store: db, MaxConcurrentSessions: auth.TwoActiveTranslationSessionLimit, Tokens: auth.TokenIssuer{Issuer: "it-cloud", Audience: "it-api", SessionAudience: "it-agent", AccessSecret: []byte("integration-access-secret-0123456789"), SessionSecret: []byte("integration-session-secret-0123456789")}}
+	grant, err := service.CreateTranslationSession(ctx, owner, "quota-long", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := now
+	for ; at.Before(now.Add(40 * time.Minute)); at = at.Add(time.Second) {
+		if _, err := service.AuthorizeTranslationSession(ctx, grant.Token, at); err != nil {
+			t.Fatalf("after %v: %v", at.Sub(now), err)
+		}
+	}
+	connection := uuid.New()
+	if err := service.RecordSessionAudio(ctx, grant.Token, connection, 2400, at); err != nil {
+		t.Fatalf("record audio with the expired token: %v", err)
+	}
+	var stopped domain.TerminatedTranslationSessionError
+	if _, err := service.AuthorizeTranslationSession(ctx, grant.Token, at.Add(auth.DefaultTranslationSessionTTL)); !errors.As(err, &stopped) || stopped.Reason != domain.TerminationExpired {
+		t.Fatalf("after the checks stopped = %v", err)
 	}
 
 	// A disabled account keeps its refresh token and hears why; a deleted one

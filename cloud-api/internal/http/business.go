@@ -1316,7 +1316,7 @@ func (a api) session(w http.ResponseWriter, r *http.Request) {
 		domainError(w, r, e)
 		return
 	}
-	writeJSON(w, 201, map[string]any{"session_id": v.Session.ID, "user_id": p.id, "install_id": v.Session.InstallID, "expires_at": v.Session.ExpiresAt, "token": v.Token})
+	writeJSON(w, 201, map[string]any{"session_id": v.Session.ID, "user_id": p.id, "install_id": v.Session.InstallID, "expires_at": v.Session.ExpiresAt, "extends_while_connected": a.agentServiceToken != "", "token": v.Token})
 }
 func (a api) sessions(w http.ResponseWriter, r *http.Request) {
 	p, _ := current(r)

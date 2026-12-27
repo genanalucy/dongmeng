@@ -597,7 +597,7 @@ func (p *Postgres) AccountOverview(ctx context.Context, user uuid.UUID, now time
 		return domain.AccountOverview{}, err
 	}
 	overview := domain.AccountOverview{User: accountUser}
-	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(sum(audio_seconds), 0), count(*), max(created_at) FROM usage_records WHERE user_id=$1`, user).Scan(&overview.Usage.AudioSeconds, &overview.Usage.SessionCount, &overview.Usage.LastUsedAt); err != nil {
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(sum(`+meteredSeconds+`),0)::bigint,count(*),max(GREATEST(u.created_at,m.updated_at)) FROM `+meteredSessions+` WHERE s.user_id=$1 AND `+sessionWasUsed, user).Scan(&overview.Usage.AudioSeconds, &overview.Usage.SessionCount, &overview.Usage.LastUsedAt); err != nil {
 		return domain.AccountOverview{}, storeErr(err)
 	}
 	rows, err := p.pool.Query(ctx, `SELECT e.id,e.user_id,e.kind,e.starts_at,e.expires_at,GREATEST(e.starts_at,COALESCE(s.period_starts_at,e.starts_at)) FROM entitlements e LEFT JOIN app_store_subscriptions s ON s.entitlement_id=e.id WHERE e.user_id=$1 AND e.revoked_at IS NULL ORDER BY e.expires_at DESC,e.id DESC`, user)
@@ -623,7 +623,7 @@ func (p *Postgres) AccountOverview(ctx context.Context, user uuid.UUID, now time
 }
 
 func (p *Postgres) ListAccountUsage(ctx context.Context, user uuid.UUID, limit, offset int) ([]domain.AccountUsage, error) {
-	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,COALESCE(u.audio_seconds,0),COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM translation_sessions s LEFT JOIN usage_records u ON u.session_id=s.id AND u.user_id=s.user_id WHERE s.user_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT $2 OFFSET $3`, user, limit, offset)
+	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,`+meteredSeconds+`,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM `+meteredSessions+` WHERE s.user_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT $2 OFFSET $3`, user, limit, offset)
 	if err != nil {
 		return nil, storeErr(err)
 	}
@@ -639,11 +639,10 @@ func (p *Postgres) ListAccountUsage(ctx context.Context, user uuid.UUID, limit, 
 	return out, storeErr(rows.Err())
 }
 
-// ListUsageStatsSessions reads billed sessions for the usage summary. It
-// starts from usage_records, like AccountOverview, so the summary's session
-// count matches the overview's.
+// ListUsageStatsSessions reads used sessions for the usage summary, the same
+// ones AccountOverview counts.
 func (p *Postgres) ListUsageStatsSessions(ctx context.Context, user uuid.UUID, since, until time.Time, limit int) ([]domain.UsageStatsSession, error) {
-	rows, err := p.pool.Query(ctx, `SELECT s.created_at,u.audio_seconds,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM usage_records u JOIN translation_sessions s ON s.id=u.session_id AND s.user_id=u.user_id WHERE u.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 ORDER BY s.created_at DESC,s.id DESC LIMIT $4`, user, since.UTC(), until.UTC(), limit)
+	rows, err := p.pool.Query(ctx, `SELECT s.created_at,`+meteredSeconds+`,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM `+meteredSessions+` WHERE s.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND `+sessionWasUsed+` ORDER BY s.created_at DESC,s.id DESC LIMIT $4`, user, since.UTC(), until.UTC(), limit)
 	if err != nil {
 		return nil, storeErr(err)
 	}
@@ -659,10 +658,10 @@ func (p *Postgres) ListUsageStatsSessions(ctx context.Context, user uuid.UUID, s
 	return out, storeErr(rows.Err())
 }
 
-// ListUsageSessions lists billed sessions the same way ListUsageStatsSessions
+// ListUsageSessions lists used sessions the same way ListUsageStatsSessions
 // reads them, so the list adds up to the summary's totals.
 func (p *Postgres) ListUsageSessions(ctx context.Context, user uuid.UUID, filter domain.UsageSessionsFilter) ([]domain.UsageSession, error) {
-	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,u.audio_seconds,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM usage_records u JOIN translation_sessions s ON s.id=u.session_id AND s.user_id=u.user_id WHERE u.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND ($4='' OR (s.source_language=$4 AND s.target_language=$5)) ORDER BY s.created_at DESC,s.id DESC LIMIT $6`, user, filter.Since.UTC(), filter.Until.UTC(), filter.SourceLanguage, filter.TargetLanguage, filter.Limit)
+	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,`+meteredSeconds+`,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM `+meteredSessions+` WHERE s.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND `+sessionWasUsed+` AND ($4='' OR (s.source_language=$4 AND s.target_language=$5)) ORDER BY s.created_at DESC,s.id DESC LIMIT $6`, user, filter.Since.UTC(), filter.Until.UTC(), filter.SourceLanguage, filter.TargetLanguage, filter.Limit)
 	if err != nil {
 		return nil, storeErr(err)
 	}

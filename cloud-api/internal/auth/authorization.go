@@ -80,8 +80,13 @@ type ConcurrentTranslationSessionStore interface {
 // the resolved TerminationReason. Token consumers must consult this persisted
 // lifecycle; JWT validity alone does not make an ended, revoked, expired, or
 // otherwise terminated session usable.
+//
+// ExtendTranslationSession moves the expiry of a session (user, session, JTI)
+// to until, capped at the end of its entitlement. It must never revive a
+// session that is ended, revoked or already expired, and never shorten one.
 type TranslationSessionAuthorizationStore interface {
 	TranslationSessionState(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (domain.TranslationSessionAuthorization, error)
+	ExtendTranslationSession(ctx context.Context, user, session, jti uuid.UUID, until, now time.Time) error
 }
 
 type AuthorizationStore interface {
@@ -278,12 +283,16 @@ func (s AuthorizationService) CreateTranslationSessionWithLanguages(ctx context.
 	return TranslationGrant{Session: session, Token: token}, nil
 }
 
+// AuthorizeTranslationSession answers the Agent's periodic check of a running
+// connection. The session's expiry only has to outlast the gap between two
+// checks, so it moves along while the Agent keeps asking, and a session whose
+// Agent or phone vanished still frees its place within one TTL.
 func (s AuthorizationService) AuthorizeTranslationSession(ctx context.Context, token string, now time.Time) (Claims, error) {
 	store := s.translationSessionAuthorizationStore()
 	if store == nil || now.IsZero() {
 		return Claims{}, fmt.Errorf("%w: translation session authorization is not configured", domain.ErrUnauthorized)
 	}
-	claims, err := s.Tokens.ParseTranslationAt(token, now.UTC())
+	claims, err := s.Tokens.ParseRunningTranslationAt(token, now.UTC())
 	if err != nil {
 		return Claims{}, domain.ErrUnauthorized
 	}
@@ -307,6 +316,10 @@ func (s AuthorizationService) AuthorizeTranslationSession(ctx context.Context, t
 		return Claims{}, fmt.Errorf("%w: translation session state", domain.ErrStoreUnavailable)
 	}
 	if state.Active {
+		if ttl, err := s.translationTTL(); err == nil && state.ExpiresAt.Sub(now) < ttl/2 {
+			// A failure costs nothing yet: the next check tries again.
+			_ = store.ExtendTranslationSession(ctx, userID, sessionID, jti, now.UTC().Add(ttl), now.UTC())
+		}
 		return claims, nil
 	}
 	// Only a full identity match reaches this point, so the store-resolved

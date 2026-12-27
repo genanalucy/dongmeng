@@ -136,6 +136,19 @@ func (i TokenIssuer) ParseTranslationAt(token string, now time.Time) (Claims, er
 	}
 	return claims, nil
 }
+
+// ParseRunningTranslationAt is ParseTranslationAt for a connection that is
+// already running: the token may have expired, everything else must hold. A
+// token only has to be fresh to open a connection, which the Agent checks.
+// Whether the session may go on is the persisted lifecycle's decision, so
+// never use this without consulting it.
+func (i TokenIssuer) ParseRunningTranslationAt(token string, now time.Time) (Claims, error) {
+	var unverified Claims
+	if _, _, err := jwt.NewParser().ParseUnverified(token, &unverified); err == nil && unverified.ExpiresAt != nil && !now.Before(unverified.ExpiresAt.Time) {
+		now = unverified.ExpiresAt.Time.Add(-time.Second)
+	}
+	return i.ParseTranslationAt(token, now)
+}
 func (i TokenIssuer) parseWithAudience(token string, secret []byte, audience string, now time.Time, expectedType string) (Claims, error) {
 	if strings.TrimSpace(token) != token || token == "" || now.IsZero() || i.Issuer == "" || strings.TrimSpace(i.Issuer) != i.Issuer || audience == "" || strings.TrimSpace(audience) != audience || len(secret) < MinimumSecretBytes {
 		return Claims{}, errors.New("invalid token")

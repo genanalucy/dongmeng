@@ -40,8 +40,8 @@ type agentSessionAuthorizer interface {
 const (
 	agentConnectionHeader   = "X-LiveTrans-Connection-ID"
 	agentAudioSecondsHeader = "X-LiveTrans-Audio-Seconds"
-	// maxReportedAudioSeconds is far above what one five-minute session token
-	// can stream; anything larger is a malformed report.
+	// maxReportedAudioSeconds is far above what one connection can stream;
+	// anything larger is a malformed report.
 	maxReportedAudioSeconds = 86400
 )
 

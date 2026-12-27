@@ -84,6 +84,14 @@ WHERE s.id=$1 AND s.user_id=$2 AND s.entitlement_id=$3 AND s.jti=$4`, session, u
 	return state, nil
 }
 
+func (p *Postgres) ExtendTranslationSession(ctx context.Context, user, session, jti uuid.UUID, until, now time.Time) error {
+	_, err := p.pool.Exec(ctx, `UPDATE translation_sessions s SET expires_at=LEAST($4::timestamptz,e.expires_at)
+FROM entitlements e
+WHERE s.id=$1 AND s.user_id=$2 AND s.jti=$3 AND s.ended_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>$5
+AND e.id=s.entitlement_id AND e.user_id=s.user_id AND e.revoked_at IS NULL AND LEAST($4::timestamptz,e.expires_at)>s.expires_at`, session, user, jti, until.UTC(), now.UTC())
+	return storeErr(err)
+}
+
 func (p *Postgres) StackAnnualEntitlement(ctx context.Context, user uuid.UUID, now time.Time) (domain.Entitlement, error) {
 	var e domain.Entitlement
 	err := p.tx(ctx, func(t pgx.Tx) error {

@@ -38,6 +38,10 @@ func (s *agentContractStore) TranslationSessionState(_ context.Context, user, se
 	return s.stateResult, nil
 }
 
+func (s *agentContractStore) ExtendTranslationSession(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time, time.Time) error {
+	return nil
+}
+
 const testAgentServiceToken = "agent-service-token-0123456789abcdef0123456789abcdef"
 
 var agentTestNow = time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)

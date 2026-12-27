@@ -73,7 +73,7 @@ func (s AuthorizationService) RecordSessionAudio(ctx context.Context, token stri
 	if connection == uuid.Nil || seconds < 1 {
 		return fmt.Errorf("%w: invalid session audio report", domain.ErrInvalid)
 	}
-	claims, err := s.Tokens.ParseTranslationAt(token, now.UTC())
+	claims, err := s.Tokens.ParseRunningTranslationAt(token, now.UTC())
 	if err != nil {
 		return domain.ErrUnauthorized
 	}

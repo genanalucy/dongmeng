@@ -44,6 +44,8 @@ type qwenClient struct {
 	httpClient   *http.Client
 }
 
+const qwenConnectionLimit = time.Hour
+
 func NewQwenClient(cfg config.Config) Client {
 	return qwenClient{apiKey: cfg.DashScopeAPIKey, host: cfg.QwenAPIHost}
 }
@@ -109,11 +111,13 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 		}
 	}()
 	// Bound even a continuously-fed forgotten session; no automatic paid reconnect.
+	// Cloud now keeps a session authorized while it is connected, so this is the
+	// longest one translation runs without the client connecting again.
 	s.timerMu.Lock()
 	select {
 	case <-s.done:
 	default:
-		s.lifetimeTimer = time.AfterFunc(15*time.Minute, func() {
+		s.lifetimeTimer = time.AfterFunc(qwenConnectionLimit, func() {
 			s.terminal(Event{Type: "error", Code: "QWEN_SESSION_LIMIT", Message: "translation session reached its time limit"})
 		})
 	}
