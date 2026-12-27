@@ -41,6 +41,14 @@ sha256sum -c livetrans-<时间>.dump.sha256
 createdb livetrans_restored && pg_restore --exit-on-error -d livetrans_restored livetrans-<时间>.dump
 ```
 
+切换之前，在新库里把历史的变更编号往后跳一大段，否则手机记得的编号比库里大，会一直拉不到别的手机的新内容：
+
+```sql
+SELECT setval(pg_get_serial_sequence('history_changes', 'cursor'), (SELECT COALESCE(max(cursor), 0) FROM history_changes) + 1000000000);
+```
+
+备份之后才上传的句子，手机以为已经传过，不会再传。它们只留在那台手机上，退出登录就没有了。
+
 ## 报警
 
 每分钟检查一次。同一个问题连续两次才发，之后每 6 小时提醒一次，恢复时再说一声。

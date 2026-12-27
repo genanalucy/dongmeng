@@ -14,5 +14,7 @@ UPDATE history_projects x SET key_version=NULL,nonce=NULL,ciphertext=NULL,update
     FROM users u WHERE u.id = x.user_id AND u.deleted_at IS NOT NULL AND x.deleted_at IS NULL;
 -- The new cloud-api then removes the recordings' files.
 UPDATE history_recordings x SET duration_ms=NULL,started_at=NULL,content_mac=NULL,deleted_at=GREATEST(now(),x.created_at)
-    FROM history_sessions s WHERE s.id = x.session_id AND s.user_id = x.user_id AND s.deleted_at IS NOT NULL AND x.stored_at IS NOT NULL AND x.deleted_at IS NULL;
+    WHERE x.stored_at IS NOT NULL AND x.deleted_at IS NULL AND (
+        EXISTS (SELECT 1 FROM history_sessions s WHERE s.id = x.session_id AND s.user_id = x.user_id AND s.deleted_at IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM users u WHERE u.id = x.user_id AND u.deleted_at IS NOT NULL));
 COMMIT;
