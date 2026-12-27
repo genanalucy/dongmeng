@@ -22,7 +22,7 @@ func TestTranslationPreferencesLifecycle(t *testing.T) {
 	read := func(owner uuid.UUID, want domain.TranslationPreferences) {
 		t.Helper()
 		got, err := f.db.TranslationPreferences(f.ctx, owner)
-		if err != nil || !got.UpdatedAt.Equal(want.UpdatedAt) {
+		if err != nil || !got.UpdatedAt.Equal(want.UpdatedAt) || got.UpdatedAt.Location() != time.UTC {
 			t.Fatalf("read %+v, %v, want %+v", got, err, want)
 		}
 		got.UpdatedAt = want.UpdatedAt

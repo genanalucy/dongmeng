@@ -14,6 +14,8 @@ func (p *Postgres) TranslationPreferences(ctx context.Context, user uuid.UUID) (
 	var x domain.TranslationPreferences
 	err := p.pool.QueryRow(ctx, `SELECT start_mode,language_pairs,updated_at FROM translation_preferences WHERE user_id=$1`, user).
 		Scan(&x.StartMode, &x.LanguagePairs, &x.UpdatedAt)
+	// The same text as the answer to the save, whatever zone the server is in.
+	x.UpdatedAt = x.UpdatedAt.UTC()
 	return x, storeErr(err)
 }
 
