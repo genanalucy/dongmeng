@@ -122,6 +122,7 @@ type Server struct {
 	languages       speechlang.List
 	drain           *drainState
 	seats           *seats
+	timers          timers
 }
 
 func New(opts Options) *Server {
@@ -146,6 +147,10 @@ func New(opts Options) *Server {
 		sessionVerifier: opts.SessionVerifier, cloudAuthorizer: opts.CloudAuthorizer,
 		governance: normalizeGovernance(opts.Governance), registry: newConnectionRegistry(),
 		languages: languages, drain: newDrainState(), seats: newSeats(opts.MaxActive),
+		timers: timers{
+			queueWait: queueWait, pingEvery: clientPingEvery, pingWait: clientPingWait,
+			hangUpAfter: hangUpAfter, windUp: connectionWindUp,
+		},
 	}
 }
 
@@ -420,7 +425,13 @@ func connectionRegistryKey(claims sessionauth.Claims) string {
 	return claims.UserID + "\x1f" + claims.SessionID + "\x1f" + claims.InstallID
 }
 
-// These are variables for the tests only.
+// timers is the copy a server took when it was made: a test that changes the
+// variables below must not reach the connections of an earlier test.
+type timers struct {
+	queueWait, pingEvery, pingWait, hangUpAfter, windUp time.Duration
+}
+
+// These are variables for the tests only. New copies them.
 var (
 	queueWait = defaultQueueWait
 	// A phone that loses its network says nothing, and TCP notices only after
@@ -711,7 +722,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			return
 		}
 		status := websocket.StatusNormalClosure
-		late := time.NewTimer(hangUpAfter)
+		late := time.NewTimer(s.timers.hangUpAfter)
 		defer late.Stop()
 		select {
 		case <-late.C:
@@ -757,7 +768,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	}
 	go func() {
 		defer close(workerDone)
-		tooLong := time.NewTimer(connectionWindUp)
+		tooLong := time.NewTimer(s.timers.windUp)
 		defer tooLong.Stop()
 		for {
 			select {
@@ -803,7 +814,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	// answer waits behind the audio.
 	var lastHeard atomic.Int64
 	go func() {
-		every := time.NewTicker(clientPingEvery)
+		every := time.NewTicker(s.timers.pingEvery)
 		defer every.Stop()
 		for {
 			select {
@@ -812,7 +823,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			case <-every.C:
 			}
 			asked := time.Now()
-			pingCtx, pingCancel := context.WithTimeout(ctx, clientPingWait)
+			pingCtx, pingCancel := context.WithTimeout(ctx, s.timers.pingWait)
 			err := conn.Ping(pingCtx)
 			pingCancel()
 			if err != nil && ctx.Err() == nil && lastHeard.Load() > asked.UnixNano() {
@@ -853,7 +864,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			// After a network stall the client's audio arrives all at once.
 			// Stop reading for a moment instead of dropping the sentence.
-			full := time.NewTimer(queueWait)
+			full := time.NewTimer(s.timers.queueWait)
 			select {
 			case queue <- payload:
 				full.Stop()
