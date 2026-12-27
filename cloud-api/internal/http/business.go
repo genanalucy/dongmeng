@@ -802,8 +802,12 @@ func (a api) logout(w http.ResponseWriter, r *http.Request) {
 		inputError(w, r)
 		return
 	}
-	if e := (auth.RefreshManager{Store: a.store}).Revoke(r.Context(), x.RefreshToken, a.now()); e != nil {
+	if _, e := domain.ParseRefreshToken(x.RefreshToken); e != nil {
 		inputError(w, r)
+		return
+	}
+	if e := (auth.RefreshManager{Store: a.store}).Revoke(r.Context(), x.RefreshToken, a.now()); e != nil {
+		internalError(w, r, e)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
