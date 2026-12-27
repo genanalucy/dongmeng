@@ -39,6 +39,13 @@ func TestTurnTiming(t *testing.T) {
 			"[heard_to_text_ms 100 heard_to_voice_ms 200 source_done_to_text_done_ms 300]",
 			"[heard_to_text_ms 400 heard_to_voice_ms 500 source_done_to_text_done_ms 400]",
 		}},
+		{"translated while they still talk", []step{
+			{0, "source_partial", ""}, {500, "translation_partial", "a"}, {900, "source_partial", ""}, {1000, "source_final", ""}, {1200, "translation_final", "a"}, {1300, "tts_audio", "a"},
+			{5000, "source_partial", ""}, {5500, "translation_partial", "b"}, {6000, "source_final", ""}, {6200, "translation_final", "b"}, {6300, "tts_audio", "b"},
+		}, []string{
+			"[heard_to_text_ms 500 heard_to_voice_ms 1300 source_done_to_text_done_ms 200]",
+			"[heard_to_text_ms 500 heard_to_voice_ms 1300 source_done_to_text_done_ms 200]",
+		}},
 		{"no voice", []step{{0, "source_final", ""}, {250, "translation_final", "a"}},
 			[]string{"[heard_to_text_ms 250 source_done_to_text_done_ms 250]"}},
 		{"nothing said", []step{{0, "finish", ""}, {10, "finished", ""}}, nil},

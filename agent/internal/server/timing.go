@@ -25,7 +25,10 @@ type turnTiming struct {
 	finish  time.Time
 }
 
-type timedSource struct{ heard, done time.Time }
+type timedSource struct {
+	heard, done time.Time
+	taken       bool // a reply measures from it
+}
 
 type timedReply struct {
 	source           *timedSource
@@ -111,8 +114,13 @@ func (t *turnTiming) openReply(id string) *timedReply {
 	}
 	reply := &timedReply{}
 	// Replies come in the order the sentences were spoken.
-	if len(t.sources) > 0 {
-		reply.source, t.sources = t.sources[0], t.sources[1:]
+	// The first words of a translation can come before the sentence is over.
+	for _, source := range t.sources {
+		if !source.taken {
+			source.taken = true
+			reply.source = source
+			break
+		}
 	}
 	t.replies[id] = reply
 	if len(t.order) > maxTimedReplies {
