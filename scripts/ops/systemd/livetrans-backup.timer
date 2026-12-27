@@ -1,0 +1,10 @@
+[Unit]
+Description=LiveTrans database backup
+
+[Timer]
+# 03:10 in Beijing.
+OnCalendar=*-*-* 19:10:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

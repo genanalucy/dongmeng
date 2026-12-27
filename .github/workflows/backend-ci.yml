@@ -6,12 +6,14 @@ on:
       - 'cloud-api/**'
       - 'agent/**'
       - 'migrations/**'
+      - 'scripts/ops/**'
       - '.github/workflows/backend-ci.yml'
   pull_request:
     paths:
       - 'cloud-api/**'
       - 'agent/**'
       - 'migrations/**'
+      - 'scripts/ops/**'
   workflow_dispatch:
 
 permissions:
@@ -74,3 +76,13 @@ jobs:
           CLOUD_API_TEST_DATABASE_URL: postgres://cloud:cloud-dev-only@127.0.0.1:15432/cloud?sslmode=disable
         shell: bash
         run: go test -tags=integration -p 1 -count=1 -v ./integration ./internal/migrate 2>&1 | tee integration.log | grep -E '^(--- |FAIL|ok|PASS)|_test.go:'
+
+  # The alert script, with stand-ins for the network and the journal. The backup
+  # script needs PostgreSQL 17 tools: run scripts/ops/test-db-backup.sh by hand.
+  ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alert script
+        run: bash -n scripts/ops/db-backup.sh && bash scripts/ops/test-health-check.sh

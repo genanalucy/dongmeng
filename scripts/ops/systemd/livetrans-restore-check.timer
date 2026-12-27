@@ -1,0 +1,10 @@
+[Unit]
+Description=LiveTrans backup restore check
+
+[Timer]
+# Mondays 04:10 in Beijing, after the backup.
+OnCalendar=Sun *-*-* 20:10:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
