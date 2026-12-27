@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -25,6 +26,18 @@ const (
 	maxArgonThreads  uint8  = 4
 )
 
+// hashing bounds how many passwords are hashed at once. Each one holds 64 MiB,
+// so a burst of sign-ins could otherwise take the whole server's memory. One
+// hash already keeps argonParallelism cores busy: more at a time would only
+// need more memory, not finish sooner.
+var hashing = make(chan struct{}, max(1, min(4, runtime.GOMAXPROCS(0)/int(argonParallelism))))
+
+func argonKey(password string, salt []byte, iterations, memory uint32, parallelism uint8, length uint32) []byte {
+	hashing <- struct{}{}
+	defer func() { <-hashing }()
+	return argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, length)
+}
+
 func HashPassword(password string) (string, error) {
 	validated, err := domain.ParsePassword(password)
 	if err != nil {
@@ -35,7 +48,7 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate password salt: %w", err)
 	}
-	hash := argon2.IDKey([]byte(validated), salt, argonIterations, argonMemory, argonParallelism, argonKeyLength)
+	hash := argonKey(string(validated), salt, argonIterations, argonMemory, argonParallelism, argonKeyLength)
 	return fmt.Sprintf(
 		"$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
 		argonMemory,
@@ -55,7 +68,7 @@ func VerifyPassword(encoded, password string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	actual := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(expected)))
+	actual := argonKey(password, salt, iterations, memory, parallelism, uint32(len(expected)))
 	return subtle.ConstantTimeCompare(expected, actual) == 1, nil
 }
 
