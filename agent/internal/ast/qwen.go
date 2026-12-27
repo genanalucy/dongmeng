@@ -58,6 +58,12 @@ type qwenClient struct {
 
 const qwenConnectionLimit = time.Hour
 
+// These are variables for the tests only.
+var (
+	qwenPingEvery = 15 * time.Second
+	qwenPingWait  = 20 * time.Second
+)
+
 func NewQwenClient(cfg config.Config) Client {
 	return qwenClient{apiKey: cfg.DashScopeAPIKey, host: cfg.QwenAPIHost}
 }
@@ -115,6 +121,7 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 		}
 	}
 	go s.readLoop()
+	go s.watch()
 	go func() {
 		select {
 		case <-sessionCtx.Done():
@@ -254,6 +261,30 @@ func (e qwenEvent) replyID() string {
 		return e.ItemID
 	}
 	return e.ResponseID
+}
+
+// watch notices a connection that died without a word: the audio would go
+// nowhere for minutes. It only relies on pings once one was answered.
+func (s *qwenSession) watch() {
+	every := time.NewTicker(qwenPingEvery)
+	defer every.Stop()
+	for answered := false; ; answered = true {
+		select {
+		case <-s.done:
+			return
+		case <-every.C:
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, qwenPingWait)
+		err := s.conn.Ping(ctx)
+		cancel()
+		if err == nil {
+			continue
+		}
+		if answered && s.ctx.Err() == nil {
+			s.terminal(Event{Type: "error", Code: "QWEN_CONNECTION_CLOSED", Message: "translation connection closed before completion"})
+		}
+		return
+	}
 }
 
 func (s *qwenSession) readLoop() {

@@ -77,16 +77,14 @@ func dialGoverned(t *testing.T, ts *httptest.Server) *websocket.Conn {
 // terminal event instead of leaving the connection half-open.
 func expectConnectionClosed(t *testing.T, conn *websocket.Conn) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		_, _, err := conn.Read(ctx)
-		cancel()
-		if err != nil {
+		if _, _, err := conn.Read(ctx); err != nil {
+			if ctx.Err() != nil {
+				t.Fatal("connection remained open after the terminal event")
+			}
 			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connection remained open after the terminal event")
 		}
 	}
 }
@@ -272,7 +270,7 @@ func TestSustainedUnreachableCloudFailsClosedInsideDeadline(t *testing.T) {
 	expectConnectionClosed(t, conn)
 }
 
-func TestDuplicateIdentityConnectionSupersedesTheOlderConnection(t *testing.T) {
+func TestOverlappingTurnsOfOneSessionCoexist(t *testing.T) {
 	fake := &fakeClient{}
 	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}}
 	ts := testGovernedHTTPServer(t, fake, authorizer, testGovernanceTimings)
@@ -292,17 +290,16 @@ func TestDuplicateIdentityConnectionSupersedesTheOlderConnection(t *testing.T) {
 		t.Fatalf("second event = %#v, want ready", event)
 	}
 
-	// The older connection for the same verified identity is cancelled and
-	// its socket closed inside the deadline.
-	expectConnectionClosed(t, first)
-	// The newer connection keeps running.
-	writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
-	if err := second.Write(writeCtx, websocket.MessageBinary, make([]byte, PCMFrameBytes-1)); err != nil {
-		t.Fatal(err)
-	}
-	writeCancel()
-	if event := readEvent(t, second); event.Code != "INVALID_PCM_FRAME" {
-		t.Fatalf("event = %#v, want INVALID_PCM_FRAME proving the replacement still runs", event)
+	// Both still answer: the older turn may be finishing its voice.
+	for _, conn := range []*websocket.Conn{second, first} {
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
+		if err := conn.Write(writeCtx, websocket.MessageBinary, make([]byte, PCMFrameBytes-1)); err != nil {
+			t.Fatal(err)
+		}
+		writeCancel()
+		if event := readEvent(t, conn); event.Code != "INVALID_PCM_FRAME" {
+			t.Fatalf("event = %#v, want INVALID_PCM_FRAME", event)
+		}
 	}
 }
 

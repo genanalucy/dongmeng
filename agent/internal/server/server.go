@@ -415,14 +415,22 @@ func governanceDenial(err error, decision cloudauth.Decision) (code, message str
 }
 
 // connectionRegistryKey derives the stable session identity from verified
-// claims. A re-issued token keeps this identity, so a duplicate connection
-// presenting the same identity supersedes the older one locally.
+// claims. Overlapping turns of one session share it.
 func connectionRegistryKey(claims sessionauth.Claims) string {
 	return claims.UserID + "\x1f" + claims.SessionID + "\x1f" + claims.InstallID
 }
 
-// queueWait is a variable for the tests only.
-var queueWait = defaultQueueWait
+// These are variables for the tests only.
+var (
+	queueWait = defaultQueueWait
+	// A phone that loses its network says nothing, and TCP notices only after
+	// minutes. Until then its translation would keep a seat and the provider.
+	clientPingEvery = 15 * time.Second
+	clientPingWait  = 20 * time.Second
+	// The provider connection is cut after an hour. Finish the sentence and
+	// let the app connect again before that.
+	connectionWindUp = 59 * time.Minute
+)
 
 func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, sessionToken string) {
 	ctx, cancel := context.WithCancel(parent)
@@ -722,8 +730,15 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			// silent so the safe termination code survives.
 			if ctx.Err() == nil {
 				s.logError(start.SessionID, direction, "audio_send_failed", "VOLCENGINE_SESSION_FAILED", "")
-				emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
-				cancel()
+				_ = astSession.Close()
+				// The provider may report the same failure. The client gets
+				// one error and hangs up; cancelling here would drop it.
+				upstreamMu.Lock()
+				if !upstreamTerminal {
+					endUpstream()
+					emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
+				}
+				upstreamMu.Unlock()
 			}
 			return false
 		}
@@ -732,7 +747,8 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	}
 	go func() {
 		defer close(workerDone)
-		windUp := s.drain.windUp
+		tooLong := time.NewTimer(connectionWindUp)
+		defer tooLong.Stop()
 		for {
 			select {
 			case pcm, open := <-queue:
@@ -740,7 +756,8 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 					return
 				}
 				continue
-			case <-windUp:
+			case <-s.drain.windUp:
+			case <-tooLong.C:
 			}
 			// Translate what was already said, then end the sentence. The
 			// client keeps the audio that arrives from here on.
@@ -756,7 +773,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				}
 			}
 			serverFinished.Store(true)
-			s.logError(start.SessionID, direction, "restart_wind_up", "", "")
+			s.logError(start.SessionID, direction, "wind_up", "", "")
 			if err := astSession.Finish(ctx); err != nil && ctx.Err() == nil {
 				terminate(start.SessionID, direction, "finish_failed", restartingCode, restartingMessage)
 			}
@@ -768,6 +785,29 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		if !queueClosed {
 			close(queue)
 			<-workerDone
+		}
+	}()
+
+	// Pings are answered inside conn.Read, so they start with the read loop.
+	go func() {
+		every := time.NewTicker(clientPingEvery)
+		defer every.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-every.C:
+			}
+			pingCtx, pingCancel := context.WithTimeout(ctx, clientPingWait)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					s.logError(start.SessionID, direction, "client_gone", "", "")
+					cancel()
+				}
+				return
+			}
 		}
 	}()
 
