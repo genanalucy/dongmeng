@@ -208,7 +208,7 @@ func TestHistoryPushBatch(t *testing.T) {
 	t.Run("the migration goes back and forth with compacted data", func(t *testing.T) {
 		run := func(name string) {
 			t.Helper()
-			sql, err := os.ReadFile(filepath.Join(repositoryMigrationDirectory(t), "000027_history_change_compaction."+name+".sql"))
+			sql, err := os.ReadFile(filepath.Join(repositoryMigrationDirectory(t), "000028_history_change_compaction."+name+".sql"))
 			if err != nil {
 				t.Fatal(err)
 			}
