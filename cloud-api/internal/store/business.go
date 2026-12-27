@@ -398,6 +398,10 @@ func (p *Postgres) RedeemCode(ctx context.Context, user uuid.UUID, hash []byte, 
 			_, err := t.Exec(ctx, `INSERT INTO redemption_claims(code_id,user_id,entitlement_id,claimed_at) VALUES($1,$2,$3,$4)`, codeID, user, e.ID, now.UTC())
 			return storeErr(err)
 		}
+		// Two codes redeemed at once must follow each other, not overlap.
+		if err := t.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, user).Scan(new(uuid.UUID)); err != nil {
+			return storeErr(err)
+		}
 		var batch uuid.UUID
 		var days int
 		err = t.QueryRow(ctx, `UPDATE redemption_codes rc SET redeemed_by=$2,redeemed_at=GREATEST($3::timestamptz,rc.created_at) FROM code_batches cb WHERE rc.code_hash=$1 AND rc.redeemed_at IS NULL AND cb.id=rc.batch_id AND cb.disabled_at IS NULL RETURNING rc.batch_id`, hash, user, now.UTC()).Scan(&batch)
@@ -410,7 +414,7 @@ func (p *Postgres) RedeemCode(ctx context.Context, user uuid.UUID, hash []byte, 
 		if err = t.QueryRow(ctx, `SELECT duration_days FROM code_batches WHERE id=$1`, batch).Scan(&days); err != nil {
 			return err
 		}
-		err = t.QueryRow(ctx, `WITH locked AS (SELECT id FROM users WHERE id=$1 FOR UPDATE), start AS (SELECT GREATEST($2::timestamptz,COALESCE((SELECT max(expires_at) FROM entitlements WHERE user_id=$1 AND revoked_at IS NULL),$2::timestamptz)) AS at) INSERT INTO entitlements(user_id,kind,starts_at,expires_at) SELECT $1,'package',at,at+interval '365 days' FROM start RETURNING id,user_id,kind,starts_at,expires_at`, user, now.UTC()).Scan(&e.ID, &e.UserID, &e.Kind, &e.StartsAt, &e.ExpiresAt)
+		err = t.QueryRow(ctx, `WITH start AS (SELECT GREATEST($2::timestamptz,COALESCE((SELECT max(expires_at) FROM entitlements WHERE user_id=$1 AND revoked_at IS NULL),$2::timestamptz)) AS at) INSERT INTO entitlements(user_id,kind,starts_at,expires_at) SELECT $1,'package',at,at+interval '365 days' FROM start RETURNING id,user_id,kind,starts_at,expires_at`, user, now.UTC()).Scan(&e.ID, &e.UserID, &e.Kind, &e.StartsAt, &e.ExpiresAt)
 		return storeErr(err)
 	})
 	return e, err

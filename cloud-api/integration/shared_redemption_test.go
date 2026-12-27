@@ -405,3 +405,22 @@ func (f sharedRedemptionFixture) requireClaim(t *testing.T, code uuid.UUID, enti
 		t.Fatal("claim is not linked to the returned unrevoked immediate entitlement")
 	}
 }
+
+// Two single-use codes redeemed at the same moment follow each other: nobody
+// loses a year by tapping quickly.
+func TestTwoSingleUseCodesAtOnceDoNotOverlap(t *testing.T) {
+	f := openSharedRedemptionFixture(t)
+	for range 10 {
+		user := f.user(t)
+		one, two := f.code(t, false, time.Time{}), f.code(t, false, time.Time{})
+		for _, response := range sharedRedemptionRace(f.router(f.now), []*http.Request{f.request(t, user, one.plain, f.now), f.request(t, user, two.plain, f.now)}) {
+			if response.Code != http.StatusCreated {
+				t.Fatalf("status = %d", response.Code)
+			}
+		}
+		var days int
+		if err := f.raw.QueryRow(context.Background(), `SELECT extract(day FROM max(expires_at)-min(starts_at))::int FROM entitlements WHERE user_id=$1 AND kind='package'`, user).Scan(&days); err != nil || days != 730 {
+			t.Fatalf("two codes gave %d days, %v", days, err)
+		}
+	}
+}
