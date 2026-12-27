@@ -7,8 +7,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// MaxPreferredLanguagePairs bounds the saved pairs of one account.
-const MaxPreferredLanguagePairs = 50
+// MaxPreferredLanguagePairs bounds the saved pairs of one account: three rows
+// of four on the home screen. The table allows more, so that raising it needs
+// no migration.
+const MaxPreferredLanguagePairs = 12
 
 // The modes the app can open in, named like the kinds of history sessions.
 const (
@@ -55,6 +57,8 @@ func (p TranslationPreferences) Validate() error {
 type PreferencesStore interface {
 	// TranslationPreferences returns ErrNotFound until something was saved.
 	TranslationPreferences(context.Context, uuid.UUID) (TranslationPreferences, error)
-	// SaveTranslationPreferences replaces all of them; the last one wins.
-	SaveTranslationPreferences(context.Context, uuid.UUID, TranslationPreferences) error
+	// SaveTranslationPreferences replaces all of them. With a base, the
+	// UpdatedAt the change was made from, it returns ErrConflict when another
+	// device saved in between; without one the last save wins.
+	SaveTranslationPreferences(ctx context.Context, user uuid.UUID, x TranslationPreferences, base *time.Time) error
 }

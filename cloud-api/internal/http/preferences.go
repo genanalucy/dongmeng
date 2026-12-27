@@ -3,11 +3,12 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/dngmeng/cloud-api/internal/domain"
 )
 
-// preferencesBodyLimit is far above 50 pairs of 16-character codes.
+// preferencesBodyLimit is far above the most pairs of 16-character codes.
 const preferencesBodyLimit = 16 << 10
 
 func (a api) preferences(w http.ResponseWriter, r *http.Request) {
@@ -29,18 +30,20 @@ func (a api) savePreferences(w http.ResponseWriter, r *http.Request) {
 	var x struct {
 		StartMode     string                `json:"start_mode"`
 		LanguagePairs []domain.LanguagePair `json:"language_pairs"`
+		BaseUpdatedAt *time.Time            `json:"base_updated_at"`
 	}
 	if decodeLimit(w, r, &x, preferencesBodyLimit) != nil {
 		inputError(w, r)
 		return
 	}
-	saved := domain.TranslationPreferences{StartMode: x.StartMode, LanguagePairs: x.LanguagePairs, UpdatedAt: a.now().UTC()}
+	// As precise as the database, so that this answer and a later read agree.
+	saved := domain.TranslationPreferences{StartMode: x.StartMode, LanguagePairs: x.LanguagePairs, UpdatedAt: a.now().UTC().Truncate(time.Microsecond)}
 	if saved.Validate() != nil {
 		inputError(w, r)
 		return
 	}
 	p, _ := current(r)
-	if err := a.store.SaveTranslationPreferences(r.Context(), p.id, saved); err != nil {
+	if err := a.store.SaveTranslationPreferences(r.Context(), p.id, saved, x.BaseUpdatedAt); err != nil {
 		domainError(w, r, err)
 		return
 	}

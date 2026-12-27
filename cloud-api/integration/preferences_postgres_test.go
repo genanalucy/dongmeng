@@ -32,7 +32,7 @@ func TestTranslationPreferencesLifecycle(t *testing.T) {
 	}
 	first := domain.TranslationPreferences{StartMode: domain.StartModeSolo, UpdatedAt: f.now.Truncate(time.Microsecond), LanguagePairs: []domain.LanguagePair{{SourceLanguage: "zh", TargetLanguage: "en"}, {SourceLanguage: "zh", TargetLanguage: "ja"}, {SourceLanguage: "zh", TargetLanguage: "pt-BR"}}}
 	for _, owner := range []uuid.UUID{user, user, other} { // the second is a retry
-		if err := f.db.SaveTranslationPreferences(f.ctx, owner, first); err != nil {
+		if err := f.db.SaveTranslationPreferences(f.ctx, owner, first, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -40,12 +40,21 @@ func TestTranslationPreferencesLifecycle(t *testing.T) {
 
 	// Another default, one card fewer, another mode: all of it is replaced.
 	second := domain.TranslationPreferences{StartMode: domain.StartModeFaceToFace, UpdatedAt: first.UpdatedAt.Add(time.Minute), LanguagePairs: []domain.LanguagePair{first.LanguagePairs[1], first.LanguagePairs[0]}}
-	if err := f.db.SaveTranslationPreferences(f.ctx, user, second); err != nil {
+	if err := f.db.SaveTranslationPreferences(f.ctx, user, second, &first.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	read(user, second)
+
+	// A device that still shows the first ones is told, and changes nothing.
+	if err := f.db.SaveTranslationPreferences(f.ctx, user, first, &first.UpdatedAt); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("saved over another device = %v", err)
+	}
+	if err := f.db.SaveTranslationPreferences(f.ctx, f.user(uniqueUsername("third")), first, &first.UpdatedAt); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("a base without anything saved = %v", err)
+	}
+	read(user, second)
 	read(other, first)
-	if err := f.db.SaveTranslationPreferences(f.ctx, user, domain.TranslationPreferences{StartMode: domain.StartModeSolo, UpdatedAt: f.now}); !errors.Is(err, domain.ErrInvalid) {
+	if err := f.db.SaveTranslationPreferences(f.ctx, user, domain.TranslationPreferences{StartMode: domain.StartModeSolo, UpdatedAt: f.now}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("no pairs = %v", err)
 	}
 	read(user, second)
@@ -66,7 +75,7 @@ func TestTranslationPreferencesLifecycle(t *testing.T) {
 	if _, err := f.db.TranslationPreferences(f.ctx, user); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("after deletion = %v", err)
 	}
-	if err := f.db.SaveTranslationPreferences(f.ctx, user, first); !errors.Is(err, domain.ErrUnauthorized) {
+	if err := f.db.SaveTranslationPreferences(f.ctx, user, first, nil); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("saved after deletion = %v", err)
 	}
 	read(other, first)

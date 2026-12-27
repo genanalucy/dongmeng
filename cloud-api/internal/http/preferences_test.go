@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -27,7 +28,10 @@ func (s *preferencesTestStore) TranslationPreferences(_ context.Context, user uu
 	return x, nil
 }
 
-func (s *preferencesTestStore) SaveTranslationPreferences(_ context.Context, user uuid.UUID, x domain.TranslationPreferences) error {
+func (s *preferencesTestStore) SaveTranslationPreferences(_ context.Context, user uuid.UUID, x domain.TranslationPreferences, base *time.Time) error {
+	if base != nil && !s.saved[user].UpdatedAt.Equal(*base) {
+		return domain.ErrConflict
+	}
 	s.saved[user] = x
 	return nil
 }
@@ -66,6 +70,47 @@ func TestPreferencesAreSavedForTheCaller(t *testing.T) {
 		if response := accountRequest(router, method, preferencesPath, "", ""); response.Code != http.StatusUnauthorized {
 			t.Errorf("signed out %s = %d", method, response.Code)
 		}
+	}
+}
+
+func TestPreferencesNoticeAnotherDevice(t *testing.T) {
+	user, now := uuid.New(), agentTestNow.Add(1234567*time.Nanosecond)
+	store := &preferencesTestStore{adminContractStore: adminContractStore{enabled: true}, saved: map[uuid.UUID]domain.TranslationPreferences{}}
+	router := NewRouter(RouterOptions{Config: config.Config{Environment: "test", DatabaseTimeout: time.Second, RateLimitRPS: 1000, RateLimitBurst: 1000}, Store: store, Tokens: agentTestTokenIssuer(), Now: func() time.Time { return now }})
+	token := adminAccessToken(t, agentTestTokenIssuer(), user, domain.RoleUser, agentTestNow)
+	put := func(target, base string) (int, string, string) {
+		t.Helper()
+		if base != "" {
+			base = `,"base_updated_at":` + base
+		}
+		response := accountRequest(router, http.MethodPut, preferencesPath, token, `{"start_mode":"solo","language_pairs":[{"source_language":"zh","target_language":"`+target+`"}]`+base+`}`)
+		var body struct {
+			Preferences struct {
+				UpdatedAt json.RawMessage `json:"updated_at"`
+			} `json:"preferences"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return response.Code, string(body.Preferences.UpdatedAt), response.Body.String()
+	}
+	code, first, body := put("en", "")
+	if code != http.StatusOK || store.saved[user].UpdatedAt.Nanosecond()%1000 != 0 {
+		t.Fatalf("first = %d %s", code, body)
+	}
+	now = now.Add(time.Second)
+	code, second, body := put("ja", first)
+	if code != http.StatusOK || second == first {
+		t.Fatalf("from the latest = %d %s", code, body)
+	}
+	if code, _, body = put("ko", first); code != http.StatusConflict || !strings.Contains(body, "conflict") || store.saved[user].LanguagePairs[0].TargetLanguage != "ja" {
+		t.Fatalf("from an older one = %d %s, stored %+v", code, body, store.saved[user])
+	}
+	if code, _, body = put("ko", "null"); code != http.StatusOK {
+		t.Fatalf("without a base = %d %s", code, body)
+	}
+	if code, _, body = put("ko", `"yesterday"`); code != http.StatusBadRequest {
+		t.Fatalf("not a time = %d %s", code, body)
 	}
 }
 
