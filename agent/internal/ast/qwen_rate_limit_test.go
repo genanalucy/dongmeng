@@ -29,6 +29,17 @@ func TestQwenRateLimitHasItsOwnCode(t *testing.T) {
 			_, _, _ = conn.Read(r.Context())
 		}
 	}
+	hangUp := func(reason string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			var update map[string]any
+			_ = wsjson.Read(r.Context(), conn, &update)
+			_ = conn.Close(websocket.StatusInvalidFramePayloadData, reason)
+		}
+	}
 	for name, test := range map[string]struct {
 		handler http.HandlerFunc
 		want    string
@@ -36,6 +47,8 @@ func TestQwenRateLimitHasItsOwnCode(t *testing.T) {
 		"too many connections": {refuse(http.StatusTooManyRequests), QwenRateLimited},
 		"wrong key":            {refuse(http.StatusUnauthorized), "QWEN_CONNECT_FAILED"},
 		"throttled later":      {answer("Throttling.RateQuota"), QwenRateLimited},
+		"closed as too many":   {hangUp("Requests rate limit exceeded, please try again later."), QwenRateLimited},
+		"closed otherwise":     {hangUp("private detail"), "QWEN_SESSION_UPDATE_FAILED"},
 		"not purchased":        {answer("AccessDenied.Unpurchased"), "QWEN_SESSION_REJECTED"},
 	} {
 		t.Run(name, func(t *testing.T) {

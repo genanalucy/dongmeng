@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,17 @@ const QwenRateLimited = "QWEN_RATE_LIMITED"
 func qwenThrottled(code string) bool {
 	code = strings.ToLower(code)
 	return strings.Contains(code, "throttling") || strings.Contains(code, "limit_requests") || strings.Contains(code, "rate_limit")
+}
+
+// qwenSetupError names why a new connection ended before it was ready. Qwen may
+// also refuse a connection over the limit by accepting it and closing it with
+// "Requests rate limit exceeded, please try again later." as the reason.
+func qwenSetupError(err error) QwenError {
+	var closed websocket.CloseError
+	if errors.As(err, &closed) && strings.Contains(strings.ToLower(closed.Reason), "rate limit") {
+		return QwenError{QwenRateLimited}
+	}
+	return QwenError{"QWEN_SESSION_UPDATE_FAILED"}
 }
 
 type QwenError struct{ Code string }
@@ -79,13 +91,13 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	}}
 	if err = s.write(readyCtx, update); err != nil {
 		s.Close()
-		return nil, QwenError{"QWEN_SESSION_UPDATE_FAILED"}
+		return nil, qwenSetupError(err)
 	}
 	for {
 		var event qwenEvent
 		if err = wsjson.Read(readyCtx, conn, &event); err != nil {
 			s.Close()
-			return nil, QwenError{"QWEN_SESSION_UPDATE_FAILED"}
+			return nil, qwenSetupError(err)
 		}
 		if event.Code != "" || event.Type == "error" {
 			s.Close()
