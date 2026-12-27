@@ -114,7 +114,9 @@ func TestAppStoreSubscriptionStoreLifecycle(t *testing.T) {
 		t.Fatalf("entitlement after refund err = %v", err)
 	}
 	// A newer renewal after the refund restores access.
-	if _, err := db.ApplyAppStoreTransaction(ctx, params(nil, "t3", "com.livetrans.max.monthly", "max", start.Add(3*month), nil, start.Add(2*month))); err != nil {
+	again := params(nil, "t3", "com.livetrans.max.monthly", "max", start.Add(3*month), nil, start.Add(2*month))
+	again.PurchasedAt = start.Add(2 * month)
+	if _, err := db.ApplyAppStoreTransaction(ctx, again); err != nil {
 		t.Fatalf("re-subscribe: %v", err)
 	}
 	if active, err := db.ActiveEntitlement(ctx, ownerID, start.Add(2*month+time.Hour)); err != nil || active.Kind != "subscription" {
@@ -145,5 +147,87 @@ func TestAppStoreSubscriptionStoreLifecycle(t *testing.T) {
 	var logged int
 	if err := raw.QueryRow(ctx, `SELECT count(*) FROM app_store_notifications WHERE notification_uuid=$1`, record.NotificationUUID).Scan(&logged); err != nil || logged != 1 {
 		t.Fatalf("logged = %d, %v", logged, err)
+	}
+}
+
+// The purchase made last decides, whatever order the news arrives in.
+func TestAppStoreSubscriptionFollowsTheLastPurchase(t *testing.T) {
+	f := newSignInFixture(t)
+	registered, _, err := f.db.Register(f.ctx, domain.RegisterParams{Username: uniqueUsername("last"), Email: integrationEmail(), PasswordHash: f.hash, Now: f.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := registered.ID
+	day := 24 * time.Hour
+	start := f.now.Add(-60 * day).Truncate(time.Second)
+	type step struct {
+		tx, plan        string
+		bought, expires int // days after start
+		refunded        int // 0: not refunded
+		signed          int
+	}
+	run := func(t *testing.T, steps ...step) domain.AppStoreSubscription {
+		t.Helper()
+		var got domain.AppStoreSubscription
+		original := "orig-" + uuid.NewString()[:8]
+		for _, s := range steps {
+			x := domain.ApplyAppStoreTransactionParams{UserID: &user, TransactionID: s.tx, OriginalTransactionID: original, ProductID: "com.livetrans." + s.plan, Plan: s.plan, Environment: "Sandbox",
+				PurchasedAt: start.Add(time.Duration(s.bought) * day), ExpiresAt: start.Add(time.Duration(s.expires) * day), SignedAt: start.Add(time.Duration(s.signed) * day), Now: f.now}
+			if s.refunded > 0 {
+				at := start.Add(time.Duration(s.refunded) * day)
+				x.RevokedAt = &at
+			}
+			var err error
+			if got, err = f.db.ApplyAppStoreTransaction(f.ctx, x); err != nil {
+				t.Fatalf("%+v: %v", s, err)
+			}
+		}
+		var expires time.Time
+		var revoked bool
+		if err := f.raw.QueryRow(f.ctx, `SELECT expires_at,revoked_at IS NOT NULL FROM entitlements WHERE id=$1`, got.EntitlementID).Scan(&expires, &revoked); err != nil {
+			t.Fatal(err)
+		}
+		if !expires.Equal(got.ExpiresAt) || revoked != (got.RevokedAt != nil) {
+			t.Fatalf("entitlement (%v, revoked %v) differs from subscription %+v", expires, revoked, got)
+		}
+		return got
+	}
+	for _, test := range []struct {
+		name    string
+		steps   []step
+		plan    string
+		expires int
+		revoked bool
+	}{
+		{"yearly pro to monthly max", []step{{"a", "pro", 0, 365, 0, 0}, {"b", "max", 40, 70, 0, 40}}, "max", 70, false},
+		{"and the old one arrives again", []step{{"a", "pro", 0, 365, 0, 0}, {"b", "max", 40, 70, 0, 40}, {"a", "pro", 0, 365, 0, 0}}, "max", 70, false},
+		{"and the old one is refunded in part", []step{{"a", "pro", 0, 365, 0, 0}, {"b", "max", 40, 70, 0, 40}, {"a", "pro", 0, 365, 41, 41}}, "max", 70, false},
+		{"last month is refunded", []step{{"a", "pro", 30, 60, 0, 30}, {"b", "pro", 60, 90, 0, 60}, {"a", "pro", 30, 60, 61, 61}}, "pro", 90, false},
+		{"this month is refunded", []step{{"a", "pro", 30, 60, 0, 30}, {"b", "pro", 60, 90, 0, 60}, {"b", "pro", 60, 90, 61, 61}}, "pro", 90, true},
+		{"an old copy after the refund", []step{{"a", "pro", 60, 90, 0, 60}, {"a", "pro", 60, 90, 61, 61}, {"a", "pro", 60, 90, 0, 60}}, "pro", 90, true},
+		{"the refund is reversed", []step{{"a", "pro", 60, 90, 0, 60}, {"a", "pro", 60, 90, 61, 61}, {"a", "pro", 60, 90, 0, 62}}, "pro", 90, false},
+		{"bought again after a refund", []step{{"a", "pro", 60, 90, 0, 60}, {"a", "pro", 60, 90, 61, 61}, {"b", "pro", 62, 92, 0, 62}}, "pro", 92, false},
+		{"Apple extends the period", []step{{"a", "pro", 60, 90, 0, 60}, {"a", "pro", 60, 97, 0, 65}}, "pro", 97, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := run(t, test.steps...)
+			if got.Plan != test.plan || !got.ExpiresAt.Equal(start.Add(time.Duration(test.expires)*day)) || (got.RevokedAt != nil) != test.revoked {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+
+	// An administrator's decision stands when the app sends the purchase again.
+	got := run(t, step{"a", "pro", 60, 90, 0, 60})
+	if _, err := f.raw.Exec(f.ctx, `UPDATE entitlements SET revoked_at=GREATEST(now(),created_at) WHERE id=$1`, got.EntitlementID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ApplyAppStoreTransaction(f.ctx, domain.ApplyAppStoreTransactionParams{UserID: &user, TransactionID: "a", OriginalTransactionID: got.OriginalTransactionID, ProductID: "com.livetrans.pro", Plan: "pro", Environment: "Sandbox",
+		PurchasedAt: start.Add(60 * day), ExpiresAt: start.Add(90 * day), SignedAt: start.Add(60 * day), Now: f.now}); err != nil {
+		t.Fatal(err)
+	}
+	var revoked bool
+	if err := f.raw.QueryRow(f.ctx, `SELECT revoked_at IS NOT NULL FROM entitlements WHERE id=$1`, got.EntitlementID).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("revoked = %v, %v", revoked, err)
 	}
 }

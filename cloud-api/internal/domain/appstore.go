@@ -32,6 +32,8 @@ type ApplyAppStoreTransactionParams struct {
 	PurchasedAt           time.Time
 	ExpiresAt             time.Time
 	RevokedAt             *time.Time
+	// SignedAt is when Apple signed this copy of the transaction.
+	SignedAt time.Time
 	Now                   time.Time
 }
 

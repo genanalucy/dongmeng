@@ -71,6 +71,11 @@ type QuotaStore interface {
 // into calendar months counted from its first day.
 func QuotaPeriod(start, end, now time.Time) (time.Time, time.Time) {
 	start, end, now = start.UTC(), end.UTC(), now.UTC()
+	// Apple renews up to a day before the period is over. Until then the month
+	// that is ending still counts.
+	if now.Before(start) {
+		return addMonths(start, -1), start
+	}
 	if end.Sub(start) <= 32*24*time.Hour {
 		return start, end
 	}

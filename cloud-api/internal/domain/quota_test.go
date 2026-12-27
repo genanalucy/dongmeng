@@ -18,6 +18,7 @@ func TestQuotaPeriod(t *testing.T) {
 	}{
 		{"trial is one period", day(2026, 12, 1), day(2026, 12, 4), day(2026, 12, 2), day(2026, 12, 1), day(2026, 12, 4)},
 		{"monthly subscription is one period", day(2026, 12, 5), day(2027, 1, 5), day(2026, 12, 30), day(2026, 12, 5), day(2027, 1, 5)},
+		{"renewed early: the ending month still counts", day(2027, 1, 5), day(2027, 2, 5), day(2027, 1, 4), day(2026, 12, 5), day(2027, 1, 5)},
 		{"yearly: first month", day(2026, 12, 5), day(2027, 12, 5), day(2026, 12, 5), day(2026, 12, 5), day(2027, 1, 5)},
 		{"yearly: renews exactly on the day", day(2026, 12, 5), day(2027, 12, 5), day(2027, 1, 5), day(2027, 1, 5), day(2027, 2, 5)},
 		{"month end is clamped", day(2027, 1, 31), day(2028, 1, 31), day(2027, 2, 10), day(2027, 1, 31), day(2027, 2, 28)},

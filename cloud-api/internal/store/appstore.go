@@ -30,8 +30,13 @@ func scanAppStoreSubscription(row pgx.Row) (domain.AppStoreSubscription, error) 
 //   - A server notification (UserID nil) for a subscription nobody bound yet
 //     binds it to the appAccountToken account when that account exists, and
 //     otherwise returns ErrNotFound.
-//   - Out-of-order renewals never shorten the subscription; a revocation
-//     (refund) revokes the entitlement and a later, newer renewal restores it.
+//   - The transaction bought last decides, even when it ends sooner: moving
+//     from a yearly to a monthly plan does. Earlier ones arriving late, their
+//     refunds included, change nothing.
+//   - A refund of that last transaction revokes the entitlement. A newer
+//     purchase restores it, and so does the same transaction when Apple signed
+//     it without a revocation after the refund (a reversed refund). A copy
+//     signed before the refund does not.
 func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyAppStoreTransactionParams) (domain.AppStoreSubscription, error) {
 	var result domain.AppStoreSubscription
 	if !x.Valid() {
@@ -112,17 +117,28 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 			return err
 		}
 
-		newer := !expires.Before(existing.ExpiresAt)
+		var latest string
+		var boughtAt time.Time
+		if err := t.QueryRow(ctx, `SELECT latest_transaction_id,period_starts_at FROM app_store_subscriptions WHERE original_transaction_id=$1`, x.OriginalTransactionID).Scan(&latest, &boughtAt); err != nil {
+			return storeErr(err)
+		}
+		same := x.TransactionID == latest
+		stale := false
 		switch {
+		case !same:
+			stale = purchased.Before(boughtAt) || purchased.Equal(boughtAt) && expires.Before(existing.ExpiresAt)
 		case revoked != nil:
-			// Refund or revocation: keep the longest known expiry, revoke access.
+			// Refund: revoke access, keep the longest known expiry.
 			if expires.Before(existing.ExpiresAt) {
 				expires = existing.ExpiresAt
 			}
-		case newer:
-			// Renewal, upgrade or re-subscribe: extend and clear any revocation.
+		case existing.RevokedAt != nil:
+			stale = !x.SignedAt.After(*existing.RevokedAt)
 		default:
-			// Stale, out-of-order transaction: nothing to change.
+			// Apple can extend a period that was already paid for.
+			stale = !expires.After(existing.ExpiresAt)
+		}
+		if stale {
 			result = existing
 			_, err := t.Exec(ctx, `UPDATE app_store_subscriptions SET updated_at=GREATEST(updated_at,$2) WHERE original_transaction_id=$1`, x.OriginalTransactionID, now)
 			return storeErr(err)
@@ -131,21 +147,14 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 			existing.EntitlementID, owner, expires, revoked); err != nil {
 			return storeErr(err)
 		}
-		productID, plan, latest := existing.ProductID, existing.Plan, x.TransactionID
-		if newer {
-			productID, plan = x.ProductID, x.Plan
-		}
-		// A renewal starts a new billing period at its own purchase date; a
-		// refund keeps the period it revoked. The period never moves back and
-		// always ends at the expiry.
-		var periodStart *time.Time
-		if newer && revoked == nil {
-			periodStart = &purchased
+		// A new transaction starts a billing period at its own purchase date.
+		if !same {
+			boughtAt = purchased
 		}
 		row := t.QueryRow(ctx, `UPDATE app_store_subscriptions SET product_id=$2,plan=$3,environment=$4,latest_transaction_id=$5,expires_at=$6,revoked_at=$7,updated_at=GREATEST(updated_at,$8),
-			period_starts_at=LEAST(GREATEST(period_starts_at,COALESCE($9::timestamptz,period_starts_at)),$6::timestamptz-interval '1 second')
+			period_starts_at=$9
 			WHERE original_transaction_id=$1 RETURNING `+appStoreSubscriptionColumns,
-			x.OriginalTransactionID, productID, plan, x.Environment, latest, expires, revoked, now, periodStart)
+			x.OriginalTransactionID, x.ProductID, x.Plan, x.Environment, x.TransactionID, expires, revoked, now, boughtAt)
 		result, err = scanAppStoreSubscription(row)
 		return err
 	})

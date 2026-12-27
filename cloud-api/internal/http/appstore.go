@@ -77,6 +77,7 @@ func (a api) transactionParams(signed string, now time.Time) (domain.ApplyAppSto
 		Environment:           tx.Environment,
 		PurchasedAt:           appstore.Millis(tx.PurchaseDate),
 		ExpiresAt:             appstore.Millis(tx.ExpiresDate),
+		SignedAt:              appstore.Millis(tx.SignedDate),
 		Now:                   now,
 	}
 	if revoked := appstore.Millis(tx.RevocationDate); !revoked.IsZero() {

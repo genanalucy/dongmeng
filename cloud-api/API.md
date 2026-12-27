@@ -62,7 +62,7 @@ What is safe to send again after a timeout or a dropped connection:
 | `history/sync/push`, session delete, title patch | same `operation_id`: no second effect, same cursor |
 | `feedback` | same `id`: `201`, filed once |
 | `account/preferences` `PUT` | the same values are saved again; with `base_updated_at` it is `409`, and reading shows they are saved |
-| `purchases/apple` | already applied transactions count as `skipped` |
+| `purchases/apple` | applied once: the same transaction again changes nothing and still counts as `applied` |
 | `translation-sessions` | creates another session. At the limit of two, an unused grant of the same device is ended before one that carried speech |
 | `translation-sessions/{id}/end`, `usage-records` | ending twice is `204`; a second usage report for a session is `409` and changes nothing |
 | recording `PUT` | the same bytes under the same ids succeed |
@@ -183,7 +183,7 @@ The first administrator is created offline with `bootstrap-admin <username>` and
 
 ## App Store Server Notifications
 
-`POST /api/v1/app-store/notifications` is public and called by Apple (App Store Server Notifications **V2**; configure this URL for both Production and Sandbox in App Store Connect). Body `{signedPayload}` is verified like a transaction; the embedded `signedTransactionInfo` renews, upgrades, refunds (`revocationDate` revokes the entitlement) or re-subscribes the bound subscription. Out-of-order deliveries never shorten a subscription. Test pings, other environments, unlisted products and subscriptions nobody has bound are acknowledged with `200`; a forged or foreign-bundle payload gets `400`; transient storage failures return `500` so Apple retries. Each processed `notificationUUID` is logged once in `app_store_notifications`.
+`POST /api/v1/app-store/notifications` is public and called by Apple (App Store Server Notifications **V2**; configure this URL for both Production and Sandbox in App Store Connect). Body `{signedPayload}` is verified like a transaction; the embedded `signedTransactionInfo` renews, upgrades, refunds (`revocationDate` revokes the entitlement) or re-subscribes the bound subscription. The transaction bought last decides, even when it ends sooner (a yearly plan changed to a monthly one). Earlier ones arriving late, and refunds of them, change nothing. After a refund, a copy signed before it does not restore access; a reversed refund does. Test pings, other environments, unlisted products and subscriptions nobody has bound are acknowledged with `200`; a forged or foreign-bundle payload gets `400`; transient storage failures return `500` so Apple retries. Each processed `notificationUUID` is logged once in `app_store_notifications`.
 
 ## Translation JWT / main Agent contract
 
