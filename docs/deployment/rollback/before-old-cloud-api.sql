@@ -12,6 +12,10 @@ CREATE TABLE history_operations_set_aside AS
 CREATE TABLE history_changes_set_aside AS
     SELECT * FROM history_changes WHERE session_id IS NULL;
 DELETE FROM history_operations o USING history_changes c WHERE c.cursor = o.cursor AND c.session_id IS NULL;
+-- Deleting a change looks for operations that still point at it. Without this
+-- index that reads the whole table once per row, which takes hours.
+CREATE INDEX history_operations_rollback_idx ON history_operations (cursor);
 DELETE FROM history_changes WHERE session_id IS NULL;
+DROP INDEX history_operations_rollback_idx;
 SELECT count(*) AS set_aside FROM history_changes_set_aside;
 COMMIT;
