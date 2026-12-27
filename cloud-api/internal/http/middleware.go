@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +62,13 @@ func Recoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					logger.Error("request panic recovered", "request_id", RequestIDFromContext(r.Context()))
+					// The value itself may quote user data, except when the
+					// runtime made it ("index out of range ...").
+					cause := fmt.Sprintf("%T", recovered)
+					if failure, ok := recovered.(runtime.Error); ok {
+						cause = failure.Error()
+					}
+					logger.Error("request panic recovered", "request_id", RequestIDFromContext(r.Context()), "route", routePattern(r), "cause", cause, "stack", string(debug.Stack()))
 					writeError(w, r, http.StatusInternalServerError, "internal_error")
 				}
 			}()
@@ -207,13 +216,24 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !l.allow(clientIP(r.RemoteAddr)) {
+		if !l.allow(limiterKey(r)) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, r, http.StatusTooManyRequests, "rate_limited")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// limiterKey buckets by the real client. Behind the local reverse proxy every
+// request arrives from loopback, so keying on RemoteAddr alone put all users
+// in one shared bucket; trustedClientIP only honours a single
+// X-Forwarded-For value when the direct peer is loopback.
+func limiterKey(r *http.Request) string {
+	if ip := trustedClientIP(r); ip.IsValid() {
+		return ip.String()
+	}
+	return "unknown"
 }
 
 func clientIP(remoteAddress string) string {

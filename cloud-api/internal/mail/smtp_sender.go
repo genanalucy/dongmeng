@@ -3,8 +3,10 @@ package mail
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	stdmail "net/mail"
 	"net/smtp"
@@ -55,13 +57,34 @@ func (s *SMTPRegistrationCodeSender) SendRegistrationCode(ctx context.Context, e
 	if !isSixDigitCode(code) {
 		return errors.New("registration verification code must be six ASCII digits")
 	}
-	message := registrationCodeMessage(s.config.From, recipient, code)
-	sendContext, cancel := context.WithTimeout(ctx, s.config.SendTimeout)
-	defer cancel()
-	if err := s.transport.Send(sendContext, s.config, s.config.From, recipient, message); err != nil {
+	if err := s.submit(ctx, recipient, registrationCodeMessage(s.config.From, recipient, code)); err != nil {
 		return fmt.Errorf("submit registration verification email: %w", err)
 	}
 	return nil
+}
+
+// SendSignInCode delivers one sign-in code.
+func (s *SMTPRegistrationCodeSender) SendSignInCode(ctx context.Context, email, code string) error {
+	if s == nil {
+		return errors.New("SMTP sender is not initialized")
+	}
+	recipient, err := parseMailbox(email)
+	if err != nil {
+		return err
+	}
+	if !isSixDigitCode(code) {
+		return errors.New("sign-in code must be six ASCII digits")
+	}
+	if err := s.submit(ctx, recipient, signInCodeMessage(s.config.From, recipient, code)); err != nil {
+		return fmt.Errorf("submit sign-in code email: %w", err)
+	}
+	return nil
+}
+
+func (s *SMTPRegistrationCodeSender) submit(ctx context.Context, recipient string, message []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, s.config.SendTimeout)
+	defer cancel()
+	return s.transport.Send(ctx, s.config, s.config.From, recipient, message)
 }
 
 func validateConfig(config SMTPConfig) error {
@@ -112,6 +135,26 @@ func registrationCodeMessage(from, to, code string) []byte {
 		"\r\n" +
 		"Verba 邮箱验证码：" + code + "\r\n" +
 		"该验证码 10 分钟内有效。\r\n")
+}
+
+// signInCodeMessage encodes the Chinese subject and body, so the message stays
+// plain ASCII for relays that do not accept anything else.
+func signInCodeMessage(from, to, code string) []byte {
+	body := "LiveTrans 登录验证码：" + code + "\r\n" +
+		"10 分钟内有效。如果不是你本人操作，请忽略这封邮件，不要把验证码告诉别人。\r\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(body))
+	message := "From: " + from + "\r\n" +
+		"To: " + to + "\r\n" +
+		"Subject: " + mime.BEncoding.Encode("utf-8", "LiveTrans 登录验证码") + "\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"\r\n"
+	for len(encoded) > 76 {
+		message += encoded[:76] + "\r\n"
+		encoded = encoded[76:]
+	}
+	return []byte(message + encoded + "\r\n")
 }
 
 type networkSMTPTransport struct{}

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"translator-agent/internal/ast"
 	"translator-agent/internal/cloudauth"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
 
 const (
@@ -27,20 +29,28 @@ const (
 	PCMFrameBytes  = 2560
 	QueueCapacity  = 50
 
+	// pcmFrameMilliseconds is the speech in one frame: 1280 samples at 16 kHz.
+	pcmFrameMilliseconds = 80
+
+	// defaultQueueWait is how long a full audio queue may hold up reading.
+	defaultQueueWait = 5 * time.Second
+
 	// SessionSubprotocol is the only protocol negotiated when session
 	// authorization is enabled. The credential protocol is never echoed.
 	SessionSubprotocol         = "translation.v1"
 	SessionTokenProtocolPrefix = "translation.jwt."
 	maxSessionTokenBytes       = 4096
 
-	// Governance protocol error codes. TRANSLATION_SESSION_REPLACED is the
-	// only terminal state a client may map to a "replaced by another device"
-	// explanation; every other safe terminal state shares the generic
+	// Governance protocol error codes. A replacement, a used-up allowance and
+	// a disabled account each have their own code, because the user must act
+	// differently on each; every other safe terminal state shares the generic
 	// TRANSLATION_SESSION_ENDED code so the vocabulary cannot leak lifecycle
 	// detail. TRANSLATION_AUTH_UNAVAILABLE reports fail-closed termination
 	// after the Cloud stayed unreachable past the tolerated window.
 	SessionReplacedCode = "TRANSLATION_SESSION_REPLACED"
 	SessionEndedCode    = "TRANSLATION_SESSION_ENDED"
+	QuotaExhaustedCode  = "QUOTA_EXHAUSTED"
+	AccountDisabledCode = "ACCOUNT_DISABLED"
 	AuthUnavailableCode = "TRANSLATION_AUTH_UNAVAILABLE"
 
 	// defaultReauthInterval/Timeout/Tolerance mirror the documented config
@@ -56,6 +66,8 @@ const (
 
 	sessionReplacedMessage = "translation session was replaced by another device"
 	sessionEndedMessage    = "translation session is no longer active"
+	quotaExhaustedMessage  = "monthly allowance is used up"
+	accountDisabledMessage = "account is disabled"
 	authUnavailableMessage = "translation session authorization is unavailable"
 )
 
@@ -64,17 +76,14 @@ var DefaultOrigins = map[string]struct{}{
 	"http://localhost:5173": {},
 }
 
-var supportedLanguages = map[string]struct{}{
-	"zh": {},
-	"en": {},
-	"fr": {},
-	"vi": {},
-}
+// Supported start languages come from speechlang (env LIVETRANS_SPEECH_LANGUAGES,
+// default zh, en, fr, vi), the same source the Cloud API publishes at
+// GET /api/v1/languages.
 
 // CloudAuthorizer is the Cloud-authorization surface the server depends on;
 // *cloudauth.Client satisfies it.
 type CloudAuthorizer interface {
-	Authorize(ctx context.Context, sessionToken string) (cloudauth.Decision, error)
+	Authorize(ctx context.Context, sessionToken string, audio cloudauth.Audio) (cloudauth.Decision, error)
 }
 
 // GovernanceTimings bounds periodic Cloud reauthorization. Zero values fall
@@ -95,6 +104,9 @@ type Options struct {
 	SessionVerifier *sessionauth.Verifier
 	CloudAuthorizer CloudAuthorizer
 	Governance      GovernanceTimings
+	// SupportedLanguages is the start whitelist. The zero value means
+	// speechlang.Default() (zh, en, fr, vi).
+	SupportedLanguages speechlang.List
 }
 
 type Server struct {
@@ -105,6 +117,7 @@ type Server struct {
 	cloudAuthorizer CloudAuthorizer
 	governance      GovernanceTimings
 	registry        *connectionRegistry
+	languages       speechlang.List
 }
 
 func New(opts Options) *Server {
@@ -120,10 +133,15 @@ func New(opts Options) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	languages := opts.SupportedLanguages
+	if languages.IsZero() {
+		languages = speechlang.Default()
+	}
 	return &Server{
 		astClient: client, origins: origins, logger: logger,
 		sessionVerifier: opts.SessionVerifier, cloudAuthorizer: opts.CloudAuthorizer,
 		governance: normalizeGovernance(opts.Governance), registry: newConnectionRegistry(),
+		languages: languages,
 	}
 }
 
@@ -195,18 +213,19 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request) {
 }
 
 type startMessage struct {
-	Type               string   `json:"type"`
-	SessionID          string   `json:"sessionId"`
-	UserID             string   `json:"userId"`
-	InstallID          string   `json:"installId"`
-	Mode               string   `json:"mode"`
-	SourceLanguage     string   `json:"sourceLanguage"`
-	TargetLanguage     string   `json:"targetLanguage"`
-	TargetAudioFormat  string   `json:"targetAudioFormat"`
-	TargetAudioRate    int      `json:"targetAudioRate"`
-	Provider           string   `json:"provider"`
-	CandidateLanguages []string `json:"candidateLanguages"`
-	Voice              string   `json:"voice"`
+	Type                   string   `json:"type"`
+	SessionID              string   `json:"sessionId"`
+	UserID                 string   `json:"userId"`
+	InstallID              string   `json:"installId"`
+	Mode                   string   `json:"mode"`
+	SourceLanguage         string   `json:"sourceLanguage"`
+	TargetLanguage         string   `json:"targetLanguage"`
+	TargetAudioFormat      string   `json:"targetAudioFormat"`
+	TargetAudioRate        int      `json:"targetAudioRate"`
+	Provider               string   `json:"provider"`
+	CandidateLanguages     []string `json:"candidateLanguages"`
+	Voice                  string   `json:"voice"`
+	SupportsCompletedTurns bool     `json:"supportsCompletedTurns,omitempty"`
 }
 
 type finishMessage struct {
@@ -221,6 +240,9 @@ type browserEvent struct {
 	Language       string `json:"language,omitempty"`
 	SegmentID      int64  `json:"segmentId,omitempty"`
 	TargetLanguage string `json:"targetLanguage,omitempty"`
+	CompletionID   string `json:"completionId,omitempty"`
+	SourceText     string `json:"sourceText,omitempty"`
+	TranslatedText string `json:"translatedText,omitempty"`
 }
 
 type outgoingMessage struct {
@@ -240,11 +262,51 @@ func (s *Server) cloudGovernanceEnabled() bool {
 	return s.sessionVerifier != nil && s.cloudAuthorizer != nil
 }
 
-// authorizeSession performs one bounded Cloud authorization round trip.
-func (s *Server) authorizeSession(ctx context.Context, sessionToken string) (cloudauth.Decision, error) {
+// audioMeter counts the speech one connection streamed to the provider. The
+// Cloud adds these totals up for the user's monthly allowance.
+type audioMeter struct {
+	connectionID string
+	frames       atomic.Int64
+	acknowledged atomic.Int64
+}
+
+func newAudioMeter() *audioMeter {
+	return &audioMeter{connectionID: newConnectionID()}
+}
+
+// newConnectionID returns a random version 4 UUID.
+func newConnectionID() string {
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	id[6], id[8] = id[6]&0x0f|0x40, id[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+// seconds rounds to the nearest second; one frame is 80 ms of 16 kHz PCM.
+func (m *audioMeter) seconds() int {
+	return int((m.frames.Load()*pcmFrameMilliseconds + 500) / 1000)
+}
+
+// authorizeSession performs one bounded Cloud authorization round trip and
+// reports the connection's speech total with it.
+func (s *Server) authorizeSession(ctx context.Context, sessionToken string, meter *audioMeter) (cloudauth.Decision, error) {
 	authCtx, cancel := context.WithTimeout(ctx, s.governance.Timeout)
 	defer cancel()
-	return s.cloudAuthorizer.Authorize(authCtx, sessionToken)
+	seconds := meter.seconds()
+	decision, err := s.cloudAuthorizer.Authorize(authCtx, sessionToken, cloudauth.Audio{ConnectionID: meter.connectionID, Seconds: seconds})
+	if err == nil {
+		meter.acknowledged.Store(int64(seconds))
+	}
+	return decision, err
+}
+
+// reportRemainingAudio sends what the last periodic check did not cover, for
+// example a face-to-face turn shorter than one interval. The connection is
+// already over, so the answer does not matter.
+func (s *Server) reportRemainingAudio(sessionToken string, meter *audioMeter) {
+	if int64(meter.seconds()) > meter.acknowledged.Load() {
+		_, _ = s.authorizeSession(context.Background(), sessionToken, meter)
+	}
 }
 
 // governSession periodically re-authorizes the session token against the
@@ -253,7 +315,7 @@ func (s *Server) authorizeSession(ctx context.Context, sessionToken string) (clo
 // tolerated for at most the configured window and then fails closed. With
 // the configured interval, timeout, and tolerance the connection terminates
 // well inside the five-second governance deadline including teardown.
-func (s *Server) governSession(ctx context.Context, sessionToken string, terminate func(code, message string)) {
+func (s *Server) governSession(ctx context.Context, sessionToken string, meter *audioMeter, terminate func(code, message string)) {
 	ticker := time.NewTicker(s.governance.Interval)
 	defer ticker.Stop()
 	unreachableSince := time.Time{}
@@ -262,7 +324,7 @@ func (s *Server) governSession(ctx context.Context, sessionToken string, termina
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			decision, err := s.authorizeSession(ctx, sessionToken)
+			decision, err := s.authorizeSession(ctx, sessionToken, meter)
 			if err != nil {
 				if unreachableSince.IsZero() {
 					unreachableSince = time.Now()
@@ -285,7 +347,8 @@ func (s *Server) governSession(ctx context.Context, sessionToken string, termina
 }
 
 // governanceDenial maps a Cloud authorization failure to the safe client
-// vocabulary. Replacement is the only distinguishable state; every other
+// vocabulary. Replacement, a used-up allowance and a disabled account are
+// distinguishable, because the user acts differently on each; every other
 // terminal reason shares the generic ended code so lifecycle detail cannot
 // leak, and an unreachable Cloud fails closed with the unavailable code.
 func governanceDenial(err error, decision cloudauth.Decision) (code, message string) {
@@ -294,6 +357,10 @@ func governanceDenial(err error, decision cloudauth.Decision) (code, message str
 		return AuthUnavailableCode, authUnavailableMessage
 	case decision.Reason == cloudauth.ReasonReplacedByDevice:
 		return SessionReplacedCode, sessionReplacedMessage
+	case decision.Reason == cloudauth.ReasonQuotaExhausted:
+		return QuotaExhaustedCode, quotaExhaustedMessage
+	case decision.Reason == cloudauth.ReasonUserDisabled:
+		return AccountDisabledCode, accountDisabledMessage
 	default:
 		return SessionEndedCode, sessionEndedMessage
 	}
@@ -305,6 +372,9 @@ func governanceDenial(err error, decision cloudauth.Decision) (code, message str
 func connectionRegistryKey(claims sessionauth.Claims) string {
 	return claims.UserID + "\x1f" + claims.SessionID + "\x1f" + claims.InstallID
 }
+
+// queueWait is a variable for the tests only.
+var queueWait = defaultQueueWait
 
 func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, sessionToken string) {
 	ctx, cancel := context.WithCancel(parent)
@@ -385,7 +455,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		return emitMessage(outgoingMessage{event: &event})
 	}
 
-	start, err := readStart(ctx, conn, s.sessionVerifier != nil)
+	start, err := readStart(ctx, conn, s.sessionVerifier != nil, s.languages)
 	if err != nil {
 		s.logError("", "", "start_rejected", errorCode(err), "")
 		emit(browserEvent{Type: "error", Code: errorCode(err), Message: "invalid start request"})
@@ -408,8 +478,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	// provider starts, so an already ended, replaced, revoked, or otherwise
 	// terminated session never reaches the provider. An unreachable Cloud is
 	// an immediate fail-closed denial: the session has not been proven active.
+	meter := newAudioMeter()
 	if s.cloudGovernanceEnabled() {
-		decision, err := s.authorizeSession(ctx, sessionToken)
+		decision, err := s.authorizeSession(ctx, sessionToken, meter)
 		if err != nil || !decision.Active {
 			code, message := governanceDenial(err, decision)
 			s.logError(claims.SessionID, direction, "session_governance_denied", code, "")
@@ -430,7 +501,10 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				cancel()
 			}
 		}
-		go s.governSession(ctx, sessionToken, terminate)
+		go s.governSession(ctx, sessionToken, meter, terminate)
+		// Runs after the audio worker stopped, and in the background so the
+		// socket closes without waiting for the Cloud.
+		defer func() { go s.reportRemainingAudio(sessionToken, meter) }()
 	}
 	s.logError(start.SessionID, direction, "start_received", "", "")
 
@@ -471,6 +545,10 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				return
 			}
 			emit(browserEvent{Type: event.Type, Message: event.Message, LogID: event.LogID, SegmentID: event.SegmentID, TargetLanguage: event.TargetLanguage})
+		case "turn_completed":
+			if start.SupportsCompletedTurns {
+				emit(browserEvent{Type: event.Type, CompletionID: event.CompletionID, SourceText: event.SourceText, TranslatedText: event.TranslatedText})
+			}
 		case "finished":
 			upstreamTerminal = true
 			emit(browserEvent{Type: "finished"})
@@ -519,6 +597,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				}
 				return
 			}
+			meter.frames.Add(1)
 		}
 	}()
 	queueClosed := false
@@ -544,9 +623,19 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			select {
 			case queue <- payload:
-			case <-ctx.Done():
-				return
+				continue
 			default:
+			}
+			// After a network stall the client's audio arrives all at once.
+			// Stop reading for a moment instead of dropping the sentence.
+			full := time.NewTimer(queueWait)
+			select {
+			case queue <- payload:
+				full.Stop()
+			case <-ctx.Done():
+				full.Stop()
+				return
+			case <-full.C:
 				s.logError(start.SessionID, direction, "queue_overflow", "AUDIO_QUEUE_OVERFLOW", "")
 				emit(browserEvent{Type: "error", Code: "AUDIO_QUEUE_OVERFLOW", Message: "audio queue is full"})
 				return
@@ -605,7 +694,7 @@ func (s *eventSink) activate() {
 	s.pending = nil
 }
 
-func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool) (connectionStart, error) {
+func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool, languages speechlang.List) (connectionStart, error) {
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	messageType, payload, err := conn.Read(readCtx)
@@ -615,10 +704,10 @@ func readStart(ctx context.Context, conn *websocket.Conn, authRequired bool) (co
 	if messageType != websocket.MessageText {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
-	return parseStart(payload, authRequired)
+	return parseStart(payload, authRequired, languages)
 }
 
-func parseStart(payload []byte, authRequired bool) (connectionStart, error) {
+func parseStart(payload []byte, authRequired bool, languages speechlang.List) (connectionStart, error) {
 	var message startMessage
 	decoder := json.NewDecoder(strings.NewReader(string(payload)))
 	decoder.DisallowUnknownFields()
@@ -629,7 +718,7 @@ func parseStart(payload []byte, authRequired bool) (connectionStart, error) {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
 	if message.Type != "start" || !validUUID(message.SessionID) || message.Mode != "s2s" ||
-		!isSupportedLanguage(message.SourceLanguage) || !isSupportedLanguage(message.TargetLanguage) ||
+		!languages.Contains(message.SourceLanguage) || !languages.Contains(message.TargetLanguage) ||
 		message.SourceLanguage == message.TargetLanguage || message.TargetAudioFormat != "pcm" || message.TargetAudioRate != 16000 ||
 		len(message.CandidateLanguages) != 0 || message.Voice != "" ||
 		(authRequired && (strings.TrimSpace(message.UserID) == "" || strings.TrimSpace(message.InstallID) == "")) ||
@@ -637,7 +726,7 @@ func parseStart(payload []byte, authRequired bool) (connectionStart, error) {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
 	return connectionStart{
-		StartRequest: ast.StartRequest{SessionID: message.SessionID, Mode: message.Mode, SourceLanguage: message.SourceLanguage, TargetLanguage: message.TargetLanguage, TargetAudioFormat: message.TargetAudioFormat, TargetAudioRate: message.TargetAudioRate, Provider: "volcengine"},
+		StartRequest: ast.StartRequest{SessionID: message.SessionID, Mode: message.Mode, SourceLanguage: message.SourceLanguage, TargetLanguage: message.TargetLanguage, TargetAudioFormat: message.TargetAudioFormat, TargetAudioRate: message.TargetAudioRate, Provider: "volcengine", SupportsCompletedTurns: message.SupportsCompletedTurns},
 		UserID:       message.UserID, InstallID: message.InstallID,
 	}, nil
 }
@@ -668,11 +757,6 @@ func sessionTokenFromRequest(r *http.Request) (string, bool) {
 		}
 	}
 	return token, hasApplicationProtocol && token != ""
-}
-
-func isSupportedLanguage(language string) bool {
-	_, ok := supportedLanguages[language]
-	return ok
 }
 
 func validateFinish(payload []byte) error {
@@ -727,5 +811,13 @@ func (s *Server) logASTEvent(session, direction string, event ast.Event) {
 	if event.Type == "error" && event.UpstreamStatus != 0 {
 		attrs = append(attrs, "upstream_status", event.UpstreamStatus)
 	}
-	s.logger.Info("agent event", attrs...)
+	// Audio chunks and partial transcripts arrive many times a second per
+	// session; logging them at Info dominated log volume and cost. Errors and
+	// sentence-level events stay at Info.
+	switch event.Type {
+	case "tts_audio", "source_partial", "translation_partial":
+		s.logger.Debug("agent event", attrs...)
+	default:
+		s.logger.Info("agent event", attrs...)
+	}
 }

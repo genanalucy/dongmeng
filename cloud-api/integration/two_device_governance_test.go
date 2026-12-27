@@ -124,6 +124,37 @@ func TestPostgresTwoDeviceSessionGovernance(t *testing.T) {
 		return count
 	}
 
+	t.Run("a grant whose answer was lost goes before the session in use", func(t *testing.T) {
+		user, _ := registerUser(t)
+		create := func(install string, after time.Duration) uuid.UUID {
+			grant, err := service.CreateTranslationSession(ctx, user.ID, install, now.Add(after))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return grant.Session.ID
+		}
+		terminated := func(id uuid.UUID) (reason string) {
+			if err := raw.QueryRow(ctx, `SELECT COALESCE(termination_reason,'') FROM translation_sessions WHERE id=$1`, id).Scan(&reason); err != nil {
+				t.Fatal(err)
+			}
+			return reason
+		}
+		speaking := create("gov-lost", 0)
+		if _, err := raw.Exec(ctx, `INSERT INTO translation_session_audio(session_id,connection_id,audio_seconds,updated_at) VALUES($1,$2,3,$3)`, speaking, uuid.New(), now); err != nil {
+			t.Fatal(err)
+		}
+		lost := create("gov-lost", 10*time.Millisecond)
+		retried := create("gov-lost", 20*time.Millisecond)
+		if terminated(speaking) != "" || terminated(lost) == "" || terminated(retried) != "" {
+			t.Fatalf("speaking %q, lost %q, retried %q", terminated(speaking), terminated(lost), terminated(retried))
+		}
+		// Another device still replaces the oldest, used or not.
+		other := create("gov-other", 30*time.Millisecond)
+		if terminated(speaking) == "" || terminated(retried) != "" || terminated(other) != "" {
+			t.Fatalf("speaking %q, retried %q, other %q", terminated(speaking), terminated(retried), terminated(other))
+		}
+	})
+
 	t.Run("third creation replaces exactly the oldest", func(t *testing.T) {
 		user, _ := registerUser(t)
 		// The governance order is (created_at, id), and created_at is the

@@ -9,12 +9,21 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/dngmeng/cloud-api/internal/appstore"
 	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/config"
 	"github.com/dngmeng/cloud-api/internal/historycrypto"
 	httpapi "github.com/dngmeng/cloud-api/internal/http"
+	"github.com/dngmeng/cloud-api/internal/mail"
+	"github.com/dngmeng/cloud-api/internal/recordings"
 	"github.com/dngmeng/cloud-api/internal/store"
+
+	// Embedded IANA zone data: GET /api/v1/account/usage/stats and /sessions read
+	// local dates in the caller's time zone even where the server image has no
+	// zoneinfo files.
+	_ "time/tzdata"
 )
 
 var version = "dev"
@@ -43,7 +52,41 @@ func newRouterOptions(cfg config.Config, database *store.Postgres, logger *slog.
 			return httpapi.RouterOptions{}, errors.New("initialize history encryption")
 		}
 	}
+	var apple *auth.AppleVerifier
+	if len(cfg.AppleSignInAudiences) > 0 {
+		apple = &auth.AppleVerifier{Audiences: cfg.AppleSignInAudiences, Keys: auth.NewAppleJWKS(nil)}
+	}
+	var emailSignIn *auth.EmailSignInService
+	if cfg.EmailSignInEnabled {
+		sender, err := mail.NewSMTPRegistrationCodeSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, From: cfg.SMTPFrom, ConnectTimeout: cfg.SMTPConnectTimeout, SendTimeout: cfg.SMTPSendTimeout}, nil)
+		if err != nil {
+			return httpapi.RouterOptions{}, errors.New("initialize email sender")
+		}
+		if emailSignIn, err = auth.NewEmailSignInService(auth.EmailSignInService{Secret: []byte(cfg.EmailSignInSecret), Sender: sender}); err != nil {
+			return httpapi.RouterOptions{}, errors.New("initialize email sign-in")
+		}
+	}
+	var appStore *httpapi.AppStoreOptions
+	if len(cfg.AppStoreProducts) > 0 {
+		verifier, err := appstore.NewVerifier()
+		if err != nil {
+			return httpapi.RouterOptions{}, errors.New("initialize app store verifier")
+		}
+		appStore = &httpapi.AppStoreOptions{Verifier: verifier, BundleIDs: cfg.AppStoreBundleIDs, Environments: cfg.AppStoreEnvironments, Products: cfg.AppStoreProducts}
+	}
+	var recordingOptions *httpapi.RecordingOptions
+	if cfg.RecordingsEnabled {
+		files, err := recordings.NewFiles(cfg.RecordingsDir)
+		if err != nil {
+			return httpapi.RouterOptions{}, errors.New("initialize recordings directory")
+		}
+		recordingOptions = &httpapi.RecordingOptions{Blobs: files, Cleaner: recordings.NewCleaner(database, files, logger)}
+	}
 	return httpapi.RouterOptions{
+		Recordings:    recordingOptions,
+		AppleSignIn:   apple,
+		EmailSignIn:   emailSignIn,
+		AppStore:      appStore,
 		Config:        cfg,
 		Database:      database,
 		Logger:        logger,
@@ -57,6 +100,7 @@ func newRouterOptions(cfg config.Config, database *store.Postgres, logger *slog.
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
 	if err := run(logger); err != nil {
 		logger.Error("cloud-api stopped", "error", err)
 		os.Exit(1)
@@ -86,6 +130,9 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if routerOptions.Recordings != nil {
+		go routerOptions.Recordings.Cleaner.Run(rootContext)
+	}
 	server := &http.Server{
 		Addr:              cfg.Address,
 		Handler:           httpapi.NewRouter(routerOptions),
@@ -97,6 +144,9 @@ func run(logger *slog.Logger) error {
 			return rootContext
 		},
 	}
+
+	// Nothing else deletes refresh tokens; see store.PruneDeadRefreshFamilies.
+	go pruneRefreshTokens(rootContext, database, logger, time.Now)
 
 	serveErrors := make(chan error, 1)
 	go func() {

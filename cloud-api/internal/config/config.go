@@ -14,7 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dngmeng/cloud-api/internal/domain"
 	"github.com/dngmeng/cloud-api/internal/historycrypto"
+	"github.com/dngmeng/cloud-api/internal/recordings"
+	"github.com/dngmeng/cloud-api/internal/speechlang"
 )
 
 const (
@@ -31,6 +34,10 @@ const (
 	defaultSMTPPort           = 25
 	defaultSMTPConnectTimeout = 5 * time.Second
 	defaultSMTPSendTimeout    = 10 * time.Second
+	// The app records about 14 MB per hour: 7 hours per recording and roughly
+	// 150 hours per user.
+	defaultRecordingsMaxBytes     = int64(100 << 20)
+	defaultRecordingsUserMaxBytes = int64(2 << 30)
 )
 
 // Config contains all runtime settings. Secret values must never be logged.
@@ -59,6 +66,11 @@ type Config struct {
 	SMTPConnectTimeout               time.Duration
 	SMTPSendTimeout                  time.Duration
 	EmailVerificationRateLimitSecret string
+	// EmailSignInEnabled (EMAIL_SIGN_IN_ENABLED) turns on sign-in by a code
+	// sent to an email address. It needs the SMTP settings and
+	// EMAIL_SIGN_IN_SECRET, which keys the stored code hashes.
+	EmailSignInEnabled bool
+	EmailSignInSecret  string
 	// CaptchaSecret backs captcha answer hashing and per-IP rate-limit keys.
 	// It is required unconditionally because captcha registration is the only
 	// registration path; a missing secret must stop startup, not weaken it.
@@ -70,7 +82,33 @@ type Config struct {
 	HistoryEnabled    bool
 	HistoryRootKey    []byte
 	HistoryKeyVersion int
-	AppUpdate         AppUpdate
+	// Optional cloud copies of recordings, stored encrypted under the history
+	// key in RecordingsDir. Off by default: audio normally stays on the phone.
+	RecordingsEnabled      bool
+	RecordingsDir          string
+	RecordingsMaxBytes     int64
+	RecordingsUserMaxBytes int64
+	AppUpdate              AppUpdate
+	// QuotaLimits holds the monthly speech allowance per plan. It stays empty,
+	// and allowances off, until QUOTA_ENABLED is true. QUOTA_MONTHLY_MINUTES
+	// ("pro=180,max=480") overrides single plans; 0 means no limit.
+	QuotaLimits domain.QuotaLimits
+	// AppleSignInAudiences lists the iOS bundle identifiers accepted as the
+	// audience of Sign in with Apple identity tokens (APPLE_SIGN_IN_AUDIENCES,
+	// comma separated). Empty disables POST /api/v1/auth/apple.
+	AppleSignInAudiences []string
+	// App Store purchases. APP_STORE_PRODUCTS maps product IDs to plans
+	// ("com.livetrans.pro.monthly=pro,..."); empty disables purchases.
+	// APP_STORE_BUNDLE_IDS defaults to APPLE_SIGN_IN_AUDIENCES and
+	// APP_STORE_ENVIRONMENTS to "Production" (add "Sandbox" for TestFlight).
+	AppStoreProducts     map[string]string
+	AppStoreBundleIDs    []string
+	AppStoreEnvironments []string
+	// SpeechLanguages is published at GET /api/v1/languages. It is parsed
+	// from LIVETRANS_SPEECH_LANGUAGES by the same speechlang parser the Agent
+	// uses for its start whitelist; the zero value means the zh, en, fr, vi
+	// default.
+	SpeechLanguages speechlang.List
 }
 
 // AppUpdate is public OTA metadata. It is disabled unless every required field
@@ -116,6 +154,9 @@ func Load() (Config, error) {
 		Address:                          envOrDefault("CLOUD_API_ADDR", defaultAddress),
 		DatabaseURL:                      strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		AllowedOrigins:                   splitCSV(os.Getenv("CORS_ALLOWED_ORIGINS")),
+		AppleSignInAudiences:             splitCSV(os.Getenv("APPLE_SIGN_IN_AUDIENCES")),
+		AppStoreBundleIDs:                splitCSV(os.Getenv("APP_STORE_BUNDLE_IDS")),
+		AppStoreEnvironments:             splitCSV(os.Getenv("APP_STORE_ENVIRONMENTS")),
 		DatabaseTimeout:                  defaultDatabaseTimeout,
 		ShutdownTimeout:                  defaultShutdownTimeout,
 		ReadTimeout:                      defaultReadTimeout,
@@ -135,6 +176,7 @@ func Load() (Config, error) {
 		SMTPConnectTimeout:               defaultSMTPConnectTimeout,
 		SMTPSendTimeout:                  defaultSMTPSendTimeout,
 		EmailVerificationRateLimitSecret: os.Getenv("EMAIL_VERIFICATION_RATE_LIMIT_SECRET"),
+		EmailSignInSecret:                os.Getenv("EMAIL_SIGN_IN_SECRET"),
 		CaptchaSecret:                    strings.TrimSpace(os.Getenv("CAPTCHA_SECRET")),
 		AgentServiceToken:                strings.TrimSpace(os.Getenv("CLOUD_API_AGENT_SERVICE_TOKEN")),
 		AppUpdate: AppUpdate{
@@ -145,6 +187,11 @@ func Load() (Config, error) {
 			ReleaseNotes: strings.TrimSpace(os.Getenv("APP_UPDATE_RELEASE_NOTES")),
 		},
 	}
+	speechLanguages, err := speechlang.FromEnv(os.Getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SpeechLanguages = speechLanguages
 	historyRootKey, err := base64StdEnv("HISTORY_ROOT_KEY")
 	if err != nil {
 		return Config{}, err
@@ -175,14 +222,47 @@ func Load() (Config, error) {
 	if cfg.RateLimitBurst, err = intEnv("RATE_LIMIT_BURST", cfg.RateLimitBurst); err != nil {
 		return Config{}, err
 	}
+	if cfg.EmailSignInEnabled, err = boolEnv("EMAIL_SIGN_IN_ENABLED", false); err != nil {
+		return Config{}, err
+	}
 	if cfg.EmailVerificationEnabled, err = boolEnv("EMAIL_VERIFICATION_ENABLED", false); err != nil {
 		return Config{}, err
+	}
+	if cfg.AppStoreProducts, err = appStoreProductsEnv(os.Getenv("APP_STORE_PRODUCTS")); err != nil {
+		return Config{}, err
+	}
+	if len(cfg.AppStoreBundleIDs) == 0 {
+		cfg.AppStoreBundleIDs = cfg.AppleSignInAudiences
+	}
+	if len(cfg.AppStoreEnvironments) == 0 {
+		cfg.AppStoreEnvironments = []string{"Production"}
 	}
 	if cfg.HistoryEnabled, err = boolEnv("HISTORY_ENABLED", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.HistoryKeyVersion, err = intEnv("HISTORY_KEY_VERSION", 0); err != nil {
 		return Config{}, err
+	}
+	if cfg.RecordingsEnabled, err = boolEnv("RECORDINGS_ENABLED", false); err != nil {
+		return Config{}, err
+	}
+	cfg.RecordingsDir = strings.TrimSpace(os.Getenv("RECORDINGS_DIR"))
+	if cfg.RecordingsMaxBytes, err = int64Env("RECORDINGS_MAX_BYTES", defaultRecordingsMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecordingsUserMaxBytes, err = int64Env("RECORDINGS_USER_MAX_BYTES", defaultRecordingsUserMaxBytes); err != nil {
+		return Config{}, err
+	}
+	quotaEnabled, err := boolEnv("QUOTA_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	quotaLimits, err := quotaLimitsEnv(os.Getenv("QUOTA_MONTHLY_MINUTES"))
+	if err != nil {
+		return Config{}, err
+	}
+	if quotaEnabled {
+		cfg.QuotaLimits = quotaLimits
 	}
 	if cfg.AppUpdate.VersionCode, err = intEnv("APP_UPDATE_VERSION_CODE", 0); err != nil {
 		return Config{}, err
@@ -260,11 +340,17 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.TokenIssuer) == "" || strings.TrimSpace(c.AccessAudience) == "" || strings.TrimSpace(c.SessionAudience) == "" || c.AccessAudience == c.SessionAudience || len(c.AccessSecret) < 32 || len(c.SessionSecret) < 32 || c.AccessSecret == c.SessionSecret {
 		problems = append(problems, "token issuer, distinct audiences, and distinct 32-byte token keys are required")
 	}
-	if c.EmailVerificationEnabled {
-		// EMAIL_VERIFICATION_ENABLED is retained for rollback configuration
-		// compatibility only. It no longer enables any registration route: the
-		// email verification endpoints stay disabled and registration always
-		// requires a captcha, with CAPTCHA_SECRET enforced below.
+	// EMAIL_VERIFICATION_ENABLED is retained for rollback configuration
+	// compatibility only. It no longer enables any registration route: the
+	// email verification endpoints stay disabled and registration always
+	// requires a captcha, with CAPTCHA_SECRET enforced below.
+	if c.EmailVerificationEnabled && len(c.EmailVerificationRateLimitSecret) < 32 {
+		problems = append(problems, "EMAIL_VERIFICATION_RATE_LIMIT_SECRET must be at least 32 bytes")
+	}
+	if c.EmailSignInEnabled && len(c.EmailSignInSecret) < 32 {
+		problems = append(problems, "EMAIL_SIGN_IN_SECRET must be at least 32 bytes")
+	}
+	if c.EmailVerificationEnabled || c.EmailSignInEnabled {
 		if err := validateSMTPHost(c.SMTPHost, c.Environment); err != nil {
 			problems = append(problems, err.Error())
 		}
@@ -280,9 +366,6 @@ func (c Config) Validate() error {
 		}
 		if c.SMTPSendTimeout <= 0 {
 			problems = append(problems, "SMTP_SEND_TIMEOUT must be positive")
-		}
-		if len(c.EmailVerificationRateLimitSecret) < 32 {
-			problems = append(problems, "EMAIL_VERIFICATION_RATE_LIMIT_SECRET must be at least 32 bytes")
 		}
 	}
 	if len(c.CaptchaSecret) < 32 {
@@ -307,6 +390,19 @@ func (c Config) Validate() error {
 		}
 		if c.HistoryKeyVersion < 1 {
 			problems = append(problems, "HISTORY_KEY_VERSION must be a positive integer")
+		}
+	}
+	// Recordings fail closed the same way: they reuse the history cipher and
+	// need a directory that exists and accepts files before anything is served.
+	if c.RecordingsEnabled {
+		if !c.HistoryEnabled {
+			problems = append(problems, "RECORDINGS_ENABLED requires HISTORY_ENABLED")
+		}
+		if err := recordings.ValidateDirectory(c.RecordingsDir); err != nil {
+			problems = append(problems, "RECORDINGS_DIR must be the absolute path of an existing writable directory")
+		}
+		if c.RecordingsMaxBytes < 1 || c.RecordingsUserMaxBytes < c.RecordingsMaxBytes {
+			problems = append(problems, "RECORDINGS_MAX_BYTES must be positive and not exceed RECORDINGS_USER_MAX_BYTES")
 		}
 	}
 
@@ -380,6 +476,37 @@ func envOrDefault(name, fallback string) string {
 	return fallback
 }
 
+// appStoreProductsEnv parses "productID=plan,productID=plan" where plan is
+// "pro" or "max". Any malformed entry stops startup.
+func appStoreProductsEnv(value string) (map[string]string, error) {
+	products := make(map[string]string)
+	for _, item := range splitCSV(value) {
+		productID, plan, ok := strings.Cut(item, "=")
+		productID, plan = strings.TrimSpace(productID), strings.TrimSpace(plan)
+		if !ok || productID == "" || len(productID) > 128 || (plan != "pro" && plan != "max") {
+			return nil, errors.New("APP_STORE_PRODUCTS entries must be productID=pro or productID=max")
+		}
+		products[productID] = plan
+	}
+	return products, nil
+}
+
+// quotaLimitsEnv applies "plan=minutes,plan=minutes" on top of the default
+// monthly allowances. Any malformed entry stops startup.
+func quotaLimitsEnv(value string) (domain.QuotaLimits, error) {
+	limits := domain.DefaultQuotaLimits()
+	for _, item := range splitCSV(value) {
+		plan, text, _ := strings.Cut(item, "=")
+		plan = strings.TrimSpace(plan)
+		minutes, err := strconv.Atoi(strings.TrimSpace(text))
+		if _, known := limits[plan]; !known || err != nil || minutes < 0 || minutes > 1_000_000 {
+			return nil, errors.New("QUOTA_MONTHLY_MINUTES entries must be trial, package, pro or max =minutes")
+		}
+		limits[plan] = int64(minutes) * 60
+	}
+	return limits, nil
+}
+
 func splitCSV(value string) []string {
 	seen := make(map[string]struct{})
 	var values []string
@@ -439,6 +566,18 @@ func intEnv(name string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	return parsed, nil
+}
+
+func int64Env(name string, fallback int64) (int64, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
 	}

@@ -37,7 +37,7 @@ func (p *Postgres) setSessionTerminal(ctx context.Context, user, id uuid.UUID, c
 	// COALESCE keeps both the first terminal timestamp and the first recorded
 	// reason, so repeated or crossed terminal calls stay idempotent and never
 	// rewrite why a session originally stopped being usable.
-	tag, err := p.pool.Exec(ctx, "UPDATE translation_sessions SET "+column+"=COALESCE("+column+",$3), termination_reason=COALESCE(termination_reason,$4) WHERE id=$1 AND user_id=$2", id, user, now.UTC(), string(reason))
+	tag, err := p.pool.Exec(ctx, "UPDATE translation_sessions SET "+column+"=COALESCE("+column+",GREATEST($3::timestamptz,created_at)), termination_reason=COALESCE(termination_reason,$4) WHERE id=$1 AND user_id=$2", id, user, now.UTC(), string(reason))
 	if err != nil {
 		return storeErr(err)
 	}
@@ -102,7 +102,7 @@ func (p *Postgres) RevokeEntitlement(ctx context.Context, user, id uuid.UUID, no
 		if err := lockUserSessionArbitration(ctx, t, user); err != nil {
 			return err
 		}
-		tag, err := t.Exec(ctx, `UPDATE entitlements SET revoked_at=COALESCE(revoked_at,$3) WHERE id=$1 AND user_id=$2`, id, user, now.UTC())
+		tag, err := t.Exec(ctx, `UPDATE entitlements SET revoked_at=COALESCE(revoked_at,GREATEST($3::timestamptz,created_at)) WHERE id=$1 AND user_id=$2`, id, user, now.UTC())
 		if err != nil {
 			return storeErr(err)
 		}
@@ -111,7 +111,7 @@ func (p *Postgres) RevokeEntitlement(ctx context.Context, user, id uuid.UUID, no
 		}
 		// Revoking the entitlement terminates its sessions in the same
 		// transaction so the terminal reason is recorded consistently.
-		_, err = t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,$4), termination_reason=COALESCE(termination_reason,$5) WHERE user_id=$1 AND entitlement_id=$2 AND expires_at>$3 AND ended_at IS NULL AND revoked_at IS NULL`, user, id, now.UTC(), now.UTC(), string(domain.TerminationEntitlementRevoked))
+		_, err = t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,GREATEST($4::timestamptz,created_at)), termination_reason=COALESCE(termination_reason,$5) WHERE user_id=$1 AND entitlement_id=$2 AND expires_at>$3 AND ended_at IS NULL AND revoked_at IS NULL`, user, id, now.UTC(), now.UTC(), string(domain.TerminationEntitlementRevoked))
 		return storeErr(err)
 	})
 }
@@ -136,7 +136,7 @@ func (p *Postgres) DisableUser(ctx context.Context, admin, user uuid.UUID, now t
 		// Disabling the user terminates its active sessions in the same
 		// transaction, so a still-present translation token stops authorizing
 		// immediately and records why.
-		_, err = t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,$2), termination_reason=COALESCE(termination_reason,$3) WHERE user_id=$1 AND expires_at>$2 AND ended_at IS NULL AND revoked_at IS NULL`, user, now.UTC(), string(domain.TerminationUserDisabled))
+		_, err = t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,GREATEST($2::timestamptz,created_at)), termination_reason=COALESCE(termination_reason,$3) WHERE user_id=$1 AND expires_at>$2 AND ended_at IS NULL AND revoked_at IS NULL`, user, now.UTC(), string(domain.TerminationUserDisabled))
 		if err != nil {
 			return err
 		}

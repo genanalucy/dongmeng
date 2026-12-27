@@ -244,3 +244,24 @@ func validConfig() Config {
 		CaptchaSecret:                    "cccccccccccccccccccccccccccccccc",
 	}
 }
+
+func TestEmailSignInIsOffByDefaultAndFailsClosed(t *testing.T) {
+	setRequiredEnvironment(t)
+	cfg, err := Load()
+	if err != nil || cfg.EmailSignInEnabled {
+		t.Fatalf("default = %v, %v", cfg.EmailSignInEnabled, err)
+	}
+	t.Setenv("EMAIL_SIGN_IN_ENABLED", "true")
+	t.Setenv("EMAIL_SIGN_IN_SECRET", "short")
+	t.Setenv("SMTP_FROM", "")
+	t.Setenv("EMAIL_VERIFICATION_RATE_LIMIT_SECRET", "")
+	_, err = Load()
+	if err == nil || !strings.Contains(err.Error(), "EMAIL_SIGN_IN_SECRET") || !strings.Contains(err.Error(), "SMTP_FROM") || strings.Contains(err.Error(), "EMAIL_VERIFICATION_RATE_LIMIT_SECRET") {
+		t.Fatalf("incomplete configuration error = %v", err)
+	}
+	t.Setenv("EMAIL_SIGN_IN_SECRET", strings.Repeat("e", 32))
+	t.Setenv("SMTP_FROM", "no-reply@livetrans.example")
+	if cfg, err = Load(); err != nil || !cfg.EmailSignInEnabled || cfg.EmailVerificationEnabled {
+		t.Fatalf("complete configuration = %+v, %v", cfg.EmailSignInEnabled, err)
+	}
+}

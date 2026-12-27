@@ -52,7 +52,7 @@ func scanUser(row pgx.Row) (domain.User, error) {
 }
 
 func publicEmail(email string) string {
-	if strings.HasPrefix(email, "phone-") && strings.HasSuffix(email, "@reserved.invalid") {
+	if domain.IsReservedEmail(email) {
 		return ""
 	}
 	return email
@@ -234,23 +234,27 @@ func (p *Postgres) CleanupRegistrationVerificationRateLimits(ctx context.Context
 	_, err := p.pool.Exec(ctx, `DELETE FROM email_verification_rate_limits WHERE window_started_at <= $1::timestamptz - interval '1 hour'`, now.UTC())
 	return storeErr(err)
 }
+
+// UserByEmail, UserByPhone and UserByUsername also return disabled accounts,
+// with DisabledAt set: login names the reason, but only after the password
+// matched. Deleted accounts are never found.
 func (p *Postgres) UserByEmail(ctx context.Context, email string) (domain.User, string, error) {
 	var u domain.User
 	var hash string
-	err := p.pool.QueryRow(ctx, `SELECT id,COALESCE(username,''),COALESCE(phone,''),email,role,created_at,password_hash,auth_version FROM users WHERE email=$1 AND disabled_at IS NULL`, email).Scan(&u.ID, &u.Username, &u.Phone, &u.Email, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion)
+	err := p.pool.QueryRow(ctx, `SELECT id,COALESCE(username,''),COALESCE(phone,''),email,role,created_at,password_hash,auth_version,disabled_at FROM users WHERE email=$1 AND deleted_at IS NULL`, email).Scan(&u.ID, &u.Username, &u.Phone, &u.Email, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion, &u.DisabledAt)
 	u.Email = publicEmail(u.Email)
 	return u, hash, storeErr(err)
 }
 func (p *Postgres) UserByPhone(ctx context.Context, phone string) (domain.User, string, error) {
 	var u domain.User
 	var hash string
-	err := p.pool.QueryRow(ctx, `SELECT id,COALESCE(username,''),phone,role,created_at,password_hash,auth_version FROM users WHERE phone=$1 AND disabled_at IS NULL`, phone).Scan(&u.ID, &u.Username, &u.Phone, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion)
+	err := p.pool.QueryRow(ctx, `SELECT id,COALESCE(username,''),phone,role,created_at,password_hash,auth_version,disabled_at FROM users WHERE phone=$1 AND deleted_at IS NULL`, phone).Scan(&u.ID, &u.Username, &u.Phone, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion, &u.DisabledAt)
 	return u, hash, storeErr(err)
 }
 func (p *Postgres) UserByUsername(ctx context.Context, username string) (domain.User, string, error) {
 	var u domain.User
 	var hash string
-	err := p.pool.QueryRow(ctx, `SELECT id,username,COALESCE(phone,''),email,role,created_at,password_hash,auth_version FROM users WHERE username=$1 AND disabled_at IS NULL`, username).Scan(&u.ID, &u.Username, &u.Phone, &u.Email, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion)
+	err := p.pool.QueryRow(ctx, `SELECT id,username,COALESCE(phone,''),email,role,created_at,password_hash,auth_version,disabled_at FROM users WHERE username=$1 AND deleted_at IS NULL`, username).Scan(&u.ID, &u.Username, &u.Phone, &u.Email, &u.Role, &u.CreatedAt, &hash, &u.AuthVersion, &u.DisabledAt)
 	u.Email = publicEmail(u.Email)
 	return u, hash, storeErr(err)
 }
@@ -283,19 +287,49 @@ func (p *Postgres) RotateRefreshToken(ctx context.Context, oldHash, newHash []by
 		if err != nil {
 			return storeErr(err)
 		}
-		if old.RevokedAt != nil || !old.ExpiresAt.After(now) {
-			if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,$2) WHERE family_id=$1`, old.FamilyID, now.UTC()); err != nil {
+		retry := false
+		if old.RevokedAt != nil && old.ReplacedByID != nil {
+			var unused domain.RefreshToken
+			err := t.QueryRow(ctx, `SELECT id,user_id,family_id,token_hash,expires_at,revoked_at,replaced_by_id FROM refresh_tokens WHERE id=$1 FOR UPDATE`, *old.ReplacedByID).Scan(&unused.ID, &unused.UserID, &unused.FamilyID, &unused.TokenHash, &unused.ExpiresAt, &unused.RevokedAt, &unused.ReplacedByID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			retry = err == nil && old.RetryableAt(now, unused)
+		}
+		if !retry && (old.RevokedAt != nil || !old.ExpiresAt.After(now)) {
+			if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,GREATEST($2::timestamptz,created_at)) WHERE family_id=$1`, old.FamilyID, now.UTC()); err != nil {
 				return err
 			}
 			replayed = true
 			return nil // commit revocation; return the denial after commit.
 		}
-		err = t.QueryRow(ctx, `INSERT INTO refresh_tokens(user_id,family_id,token_hash,expires_at) VALUES($1,$2,$3,$4) RETURNING id,user_id,family_id,token_hash,expires_at,revoked_at,replaced_by_id`, old.UserID, old.FamilyID, newHash, expires.UTC()).Scan(&next.ID, &next.UserID, &next.FamilyID, &next.TokenHash, &next.ExpiresAt, &next.RevokedAt, &next.ReplacedByID)
+		// A disabled account keeps its token: nothing rotates, and the caller
+		// learns why instead of being told to sign in again.
+		var disabled, deleted bool
+		if err := t.QueryRow(ctx, `SELECT disabled_at IS NOT NULL,deleted_at IS NOT NULL FROM users WHERE id=$1`, old.UserID).Scan(&disabled, &deleted); err != nil {
+			return storeErr(err)
+		}
+		if deleted {
+			return domain.ErrUnauthorized
+		}
+		if disabled {
+			return domain.ErrAccountDisabled
+		}
+		// The replacement stays linked to the device that held the old token.
+		err = t.QueryRow(ctx, `INSERT INTO refresh_tokens(user_id,family_id,token_hash,expires_at,install_id) VALUES($1,$2,$3,$4,(SELECT install_id FROM refresh_tokens WHERE id=$5)) RETURNING id,user_id,family_id,token_hash,expires_at,revoked_at,replaced_by_id`, old.UserID, old.FamilyID, newHash, expires.UTC(), old.ID).Scan(&next.ID, &next.UserID, &next.FamilyID, &next.TokenHash, &next.ExpiresAt, &next.RevokedAt, &next.ReplacedByID)
 		if err != nil {
 			return storeErr(err)
 		}
-		_, err = t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=$2,replaced_by_id=$3 WHERE id=$1`, old.ID, now.UTC(), next.ID)
-		old.RevokedAt = &now
+		if retry {
+			// The answer carrying this replacement was lost. It stays without a
+			// link, so presenting it later still revokes the family.
+			if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=GREATEST($2,created_at) WHERE id=$1`, *old.ReplacedByID, now.UTC()); err != nil {
+				return storeErr(err)
+			}
+		} else {
+			old.RevokedAt = &now
+		}
+		_, err = t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=GREATEST($2::timestamptz,created_at),replaced_by_id=$3 WHERE id=$1`, old.ID, old.RevokedAt.UTC(), next.ID)
 		old.ReplacedByID = &next.ID
 		return storeErr(err)
 	})
@@ -314,16 +348,59 @@ func (p *Postgres) RevokeRefreshToken(ctx context.Context, hash []byte, now time
 		if err != nil {
 			return err
 		}
-		_, err = t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,$2) WHERE family_id=$1`, family, now.UTC())
+		_, err = t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,GREATEST($2::timestamptz,created_at)) WHERE family_id=$1`, family, now.UTC())
 		return err
 	})
 }
 func (p *Postgres) RedeemCode(ctx context.Context, user uuid.UUID, hash []byte, now time.Time) (domain.Entitlement, error) {
 	var e domain.Entitlement
 	err := p.tx(ctx, func(t pgx.Tx) error {
+		var codeID uuid.UUID
+		var shared bool
+		var expiresAt *time.Time
+		// SHARE permits parallel accounts but serializes campaign disablement
+		// against successful claims. Hashes remain the only code material here.
+		err := t.QueryRow(ctx, `SELECT rc.id,rc.shared,rc.claim_expires_at FROM redemption_codes rc JOIN code_batches cb ON cb.id=rc.batch_id WHERE rc.code_hash=$1 AND cb.disabled_at IS NULL FOR SHARE OF cb`, hash).Scan(&codeID, &shared, &expiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if shared {
+			if expiresAt == nil || !now.Before(*expiresAt) {
+				return domain.ErrConflict
+			}
+			if err := t.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 AND disabled_at IS NULL FOR UPDATE`, user).Scan(new(uuid.UUID)); err != nil {
+				return storeErr(err)
+			}
+			// Recheck the database wall clock after lock waits: a request
+			// queued before the deadline must not claim after it has passed.
+			var withinDeadline bool
+			if err := t.QueryRow(ctx, `SELECT $1::timestamptz > GREATEST($2::timestamptz,clock_timestamp())`, *expiresAt, now.UTC()).Scan(&withinDeadline); err != nil {
+				return err
+			}
+			if !withinDeadline {
+				return domain.ErrConflict
+			}
+			var claimed bool
+			if err := t.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM redemption_claims WHERE code_id=$1 AND user_id=$2)`, codeID, user).Scan(&claimed); err != nil {
+				return err
+			}
+			if claimed {
+				return domain.ErrConflict
+			}
+			// Shared invitations grant immediate access for 365 days; existing
+			// entitlements are neither revoked nor used to postpone the grant.
+			if err := t.QueryRow(ctx, `INSERT INTO entitlements(user_id,kind,starts_at,expires_at) VALUES($1,'package',$2,$2::timestamptz+interval '365 days') RETURNING id,user_id,kind,starts_at,expires_at`, user, now.UTC()).Scan(&e.ID, &e.UserID, &e.Kind, &e.StartsAt, &e.ExpiresAt); err != nil {
+				return err
+			}
+			_, err := t.Exec(ctx, `INSERT INTO redemption_claims(code_id,user_id,entitlement_id,claimed_at) VALUES($1,$2,$3,$4)`, codeID, user, e.ID, now.UTC())
+			return storeErr(err)
+		}
 		var batch uuid.UUID
 		var days int
-		err := t.QueryRow(ctx, `UPDATE redemption_codes rc SET redeemed_by=$2,redeemed_at=GREATEST($3::timestamptz,rc.created_at) FROM code_batches cb WHERE rc.code_hash=$1 AND rc.redeemed_at IS NULL AND cb.id=rc.batch_id AND cb.disabled_at IS NULL RETURNING rc.batch_id`, hash, user, now.UTC()).Scan(&batch)
+		err = t.QueryRow(ctx, `UPDATE redemption_codes rc SET redeemed_by=$2,redeemed_at=GREATEST($3::timestamptz,rc.created_at) FROM code_batches cb WHERE rc.code_hash=$1 AND rc.redeemed_at IS NULL AND cb.id=rc.batch_id AND cb.disabled_at IS NULL RETURNING rc.batch_id`, hash, user, now.UTC()).Scan(&batch)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrConflict
 		}
@@ -360,7 +437,8 @@ func lockUserSessionArbitration(ctx context.Context, t pgx.Tx, user uuid.UUID) e
 // createSessionWithLimit atomically governs the per-user active-session count.
 // Under the per-user transaction advisory lock it upserts the device, counts
 // the user's still-active sessions (expiry past `now` is ignored), ends the
-// oldest ones in the stable (created_at, id) order with the device-replacement
+// oldest ones in the stable (created_at, id) order (the requesting
+// device's own grants that never carried audio first) with the device-replacement
 // termination reason whenever the limit would be exceeded, and inserts the new
 // session behind an ownership-and-activity re-check of both its entitlement
 // and the owner still being enabled. A failure anywhere rolls the whole
@@ -385,7 +463,10 @@ func (p *Postgres) createSessionWithLimit(ctx context.Context, s domain.Translat
 			return err
 		}
 		if replace := active - limit + 1; replace > 0 {
-			tag, err := t.Exec(ctx, `UPDATE translation_sessions SET ended_at=$3, termination_reason=$4 WHERE id IN (SELECT id FROM translation_sessions WHERE user_id=$1 AND expires_at>$2 AND ended_at IS NULL AND revoked_at IS NULL ORDER BY created_at,id LIMIT $5)`, s.UserID, now.UTC(), now.UTC(), string(domain.TerminationReplacedByDevice), replace)
+			// When the answer to a creation is lost, the device asks again and
+			// the first grant is never used. That one goes before the session
+			// the same device is still speaking in.
+			tag, err := t.Exec(ctx, `UPDATE translation_sessions SET ended_at=GREATEST($3::timestamptz,created_at), termination_reason=$4 WHERE id IN (SELECT s.id FROM translation_sessions s WHERE s.user_id=$1 AND s.expires_at>$2 AND s.ended_at IS NULL AND s.revoked_at IS NULL ORDER BY (s.install_id=$6 AND NOT EXISTS(SELECT 1 FROM translation_session_audio a WHERE a.session_id=s.id)) DESC,s.created_at,s.id LIMIT $5)`, s.UserID, now.UTC(), now.UTC(), string(domain.TerminationReplacedByDevice), replace, s.InstallID)
 			if err != nil {
 				return storeErr(err)
 			}
@@ -396,7 +477,7 @@ func (p *Postgres) createSessionWithLimit(ctx context.Context, s domain.Translat
 		// The insert re-checks both governance preconditions in the same
 		// statement, so even a path that skipped the advisory lock could not
 		// persist a session for a disabled owner or an inactive entitlement.
-		tag, err := t.Exec(ctx, `INSERT INTO translation_sessions(id,user_id,entitlement_id,install_id,jti,expires_at,created_at) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND disabled_at IS NULL) AND EXISTS(SELECT 1 FROM entitlements WHERE id=$3 AND user_id=$2 AND revoked_at IS NULL AND starts_at<=$8 AND expires_at>$8)`, s.ID, s.UserID, s.EntitlementID, s.InstallID, s.JTI, s.ExpiresAt.UTC(), now.UTC(), now.UTC())
+		tag, err := t.Exec(ctx, `INSERT INTO translation_sessions(id,user_id,entitlement_id,install_id,jti,expires_at,created_at,source_language,target_language) SELECT $1,$2,$3,$4,$5,$6,$7,NULLIF($9,''),NULLIF($10,'') WHERE EXISTS(SELECT 1 FROM users WHERE id=$2 AND disabled_at IS NULL) AND EXISTS(SELECT 1 FROM entitlements WHERE id=$3 AND user_id=$2 AND revoked_at IS NULL AND starts_at<=$8 AND expires_at>$8)`, s.ID, s.UserID, s.EntitlementID, s.InstallID, s.JTI, s.ExpiresAt.UTC(), now.UTC(), now.UTC(), s.SourceLanguage, s.TargetLanguage)
 		if err != nil {
 			return storeErr(err)
 		}
@@ -510,28 +591,39 @@ func (p *Postgres) ListUsageRecords(ctx context.Context, user uuid.UUID, limit, 
 	return out, rows.Err()
 }
 
-func (p *Postgres) AccountOverview(ctx context.Context, user uuid.UUID) (domain.AccountOverview, error) {
+func (p *Postgres) AccountOverview(ctx context.Context, user uuid.UUID, now time.Time) (domain.AccountOverview, error) {
 	accountUser, err := p.UserByID(ctx, user)
 	if err != nil {
 		return domain.AccountOverview{}, err
 	}
-	var summary domain.UsageSummary
-	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(sum(audio_seconds), 0), count(*), max(created_at) FROM usage_records WHERE user_id=$1`, user).Scan(&summary.AudioSeconds, &summary.SessionCount, &summary.LastUsedAt); err != nil {
+	overview := domain.AccountOverview{User: accountUser}
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(sum(audio_seconds), 0), count(*), max(created_at) FROM usage_records WHERE user_id=$1`, user).Scan(&overview.Usage.AudioSeconds, &overview.Usage.SessionCount, &overview.Usage.LastUsedAt); err != nil {
 		return domain.AccountOverview{}, storeErr(err)
 	}
-	var entitlement domain.Entitlement
-	err = p.pool.QueryRow(ctx, `SELECT id,user_id,kind,starts_at,expires_at FROM entitlements WHERE user_id=$1 AND revoked_at IS NULL ORDER BY expires_at DESC,id DESC LIMIT 1`, user).Scan(&entitlement.ID, &entitlement.UserID, &entitlement.Kind, &entitlement.StartsAt, &entitlement.ExpiresAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.AccountOverview{User: accountUser, Usage: summary}, nil
-	}
+	rows, err := p.pool.Query(ctx, `SELECT e.id,e.user_id,e.kind,e.starts_at,e.expires_at,GREATEST(e.starts_at,COALESCE(s.period_starts_at,e.starts_at)) FROM entitlements e LEFT JOIN app_store_subscriptions s ON s.entitlement_id=e.id WHERE e.user_id=$1 AND e.revoked_at IS NULL ORDER BY e.expires_at DESC,e.id DESC`, user)
 	if err != nil {
 		return domain.AccountOverview{}, storeErr(err)
 	}
-	return domain.AccountOverview{User: accountUser, Entitlement: &entitlement, Usage: summary}, nil
+	defer rows.Close()
+	var periods []domain.EntitlementPeriod
+	for rows.Next() {
+		var value domain.EntitlementPeriod
+		if err := rows.Scan(&value.ID, &value.UserID, &value.Kind, &value.StartsAt, &value.ExpiresAt, &value.PeriodStartsAt); err != nil {
+			return domain.AccountOverview{}, storeErr(err)
+		}
+		periods = append(periods, value)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.AccountOverview{}, storeErr(err)
+	}
+	if current, ok := domain.CurrentEntitlement(periods, now); ok {
+		overview.Entitlement, overview.PeriodStartsAt = &current.Entitlement, current.PeriodStartsAt.UTC()
+	}
+	return overview, nil
 }
 
 func (p *Postgres) ListAccountUsage(ctx context.Context, user uuid.UUID, limit, offset int) ([]domain.AccountUsage, error) {
-	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,COALESCE(u.audio_seconds,0) FROM translation_sessions s LEFT JOIN usage_records u ON u.session_id=s.id AND u.user_id=s.user_id WHERE s.user_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT $2 OFFSET $3`, user, limit, offset)
+	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,COALESCE(u.audio_seconds,0),COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM translation_sessions s LEFT JOIN usage_records u ON u.session_id=s.id AND u.user_id=s.user_id WHERE s.user_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT $2 OFFSET $3`, user, limit, offset)
 	if err != nil {
 		return nil, storeErr(err)
 	}
@@ -539,7 +631,46 @@ func (p *Postgres) ListAccountUsage(ctx context.Context, user uuid.UUID, limit, 
 	out := []domain.AccountUsage{}
 	for rows.Next() {
 		var value domain.AccountUsage
-		if err := rows.Scan(&value.SessionID, &value.StartedAt, &value.EndedAt, &value.DurationSeconds); err != nil {
+		if err := rows.Scan(&value.SessionID, &value.StartedAt, &value.EndedAt, &value.DurationSeconds, &value.SourceLanguage, &value.TargetLanguage); err != nil {
+			return nil, storeErr(err)
+		}
+		out = append(out, value)
+	}
+	return out, storeErr(rows.Err())
+}
+
+// ListUsageStatsSessions reads billed sessions for the usage summary. It
+// starts from usage_records, like AccountOverview, so the summary's session
+// count matches the overview's.
+func (p *Postgres) ListUsageStatsSessions(ctx context.Context, user uuid.UUID, since, until time.Time, limit int) ([]domain.UsageStatsSession, error) {
+	rows, err := p.pool.Query(ctx, `SELECT s.created_at,u.audio_seconds,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM usage_records u JOIN translation_sessions s ON s.id=u.session_id AND s.user_id=u.user_id WHERE u.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 ORDER BY s.created_at DESC,s.id DESC LIMIT $4`, user, since.UTC(), until.UTC(), limit)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	defer rows.Close()
+	out := []domain.UsageStatsSession{}
+	for rows.Next() {
+		var value domain.UsageStatsSession
+		if err := rows.Scan(&value.StartedAt, &value.AudioSeconds, &value.SourceLanguage, &value.TargetLanguage); err != nil {
+			return nil, storeErr(err)
+		}
+		out = append(out, value)
+	}
+	return out, storeErr(rows.Err())
+}
+
+// ListUsageSessions lists billed sessions the same way ListUsageStatsSessions
+// reads them, so the list adds up to the summary's totals.
+func (p *Postgres) ListUsageSessions(ctx context.Context, user uuid.UUID, filter domain.UsageSessionsFilter) ([]domain.UsageSession, error) {
+	rows, err := p.pool.Query(ctx, `SELECT s.id,s.created_at,s.ended_at,u.audio_seconds,COALESCE(s.source_language,''),COALESCE(s.target_language,'') FROM usage_records u JOIN translation_sessions s ON s.id=u.session_id AND s.user_id=u.user_id WHERE u.user_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND ($4='' OR (s.source_language=$4 AND s.target_language=$5)) ORDER BY s.created_at DESC,s.id DESC LIMIT $6`, user, filter.Since.UTC(), filter.Until.UTC(), filter.SourceLanguage, filter.TargetLanguage, filter.Limit)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	defer rows.Close()
+	out := []domain.UsageSession{}
+	for rows.Next() {
+		var value domain.UsageSession
+		if err := rows.Scan(&value.SessionID, &value.StartedAt, &value.EndedAt, &value.AudioSeconds, &value.SourceLanguage, &value.TargetLanguage); err != nil {
 			return nil, storeErr(err)
 		}
 		out = append(out, value)
@@ -550,11 +681,12 @@ func (p *Postgres) ListAccountUsage(ctx context.Context, user uuid.UUID, limit, 
 func (p *Postgres) AccountIdentity(ctx context.Context, userID uuid.UUID) (domain.AccountIdentity, error) {
 	var profile domain.AccountIdentity
 	var phone string
-	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(username,''),email,COALESCE(phone,'') FROM users WHERE id=$1 AND disabled_at IS NULL`, userID).Scan(&profile.Username, &profile.Email, &phone); err != nil {
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(username,''),email,COALESCE(phone,''),email_verified_at IS NOT NULL,EXISTS(SELECT 1 FROM apple_identities a WHERE a.user_id=users.id) FROM users WHERE id=$1 AND disabled_at IS NULL`, userID).Scan(&profile.Username, &profile.Email, &phone, &profile.EmailVerified, &profile.AppleLinked); err != nil {
 		return domain.AccountIdentity{}, storeErr(err)
 	}
+	profile.Email = publicEmail(profile.Email)
 	if profile.Username == "" {
-		profile.Username = "旧版用户"
+		profile.Username = domain.LegacyUsername
 	}
 	if len(phone) == len("+8613800138000") && strings.HasPrefix(phone, "+86") {
 		profile.MaskedPhone = phone[:6] + "****" + phone[len(phone)-4:]
@@ -564,38 +696,112 @@ func (p *Postgres) AccountIdentity(ctx context.Context, userID uuid.UUID) (domai
 
 func (p *Postgres) UpdateIdentity(ctx context.Context, input domain.UpdateIdentityParams) (domain.User, error) {
 	var user domain.User
+	// refused is returned after the transaction commits, so a wrong code counts
+	// as an attempt. Nothing is written to the account before that point.
+	var refused error
 	err := p.tx(ctx, func(t pgx.Tx) error {
 		var hash, username, phone, existingEmail string
-		if err := t.QueryRow(ctx, `SELECT password_hash,COALESCE(username,''),COALESCE(phone,''),email FROM users WHERE id=$1 AND disabled_at IS NULL FOR UPDATE`, input.UserID).Scan(&hash, &username, &phone, &existingEmail); err != nil {
+		var verified bool
+		if err := t.QueryRow(ctx, `SELECT password_hash,COALESCE(username,''),COALESCE(phone,''),email,email_verified_at IS NOT NULL FROM users WHERE id=$1 AND disabled_at IS NULL FOR UPDATE`, input.UserID).Scan(&hash, &username, &phone, &existingEmail, &verified); err != nil {
 			return storeErr(err)
 		}
-		valid, err := auth.VerifyPassword(hash, input.CurrentPassword)
-		if err != nil || !valid {
-			return domain.ErrUnauthorized
+		withPassword := false
+		switch {
+		case input.AppleSubject != "":
+			var linked bool
+			if err := t.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM apple_identities WHERE subject=$1 AND user_id=$2)`, input.AppleSubject, input.UserID).Scan(&linked); err != nil {
+				return storeErr(err)
+			}
+			if !linked {
+				return domain.ErrUnauthorized
+			}
+		case input.EmailCode != "":
+			ok := false
+			if verified {
+				var err error
+				if ok, err = checkEmailCode(ctx, t, existingEmail, input.EmailCode, input.CodePepper, input.Now.UTC()); err != nil {
+					return err
+				}
+			}
+			if !ok {
+				refused = domain.ErrEmailCodeInvalid
+				return nil
+			}
+		default:
+			valid, err := auth.VerifyPassword(hash, input.CurrentPassword)
+			if err != nil || !valid {
+				return domain.ErrUnauthorized
+			}
+			withPassword = true
 		}
 		// A legacy account is one created before both optional identity columns
 		// existed. Its first completion can add username and phone but must retain
 		// the pre-existing email login identity.
 		email := input.Email
-		if username == "" && phone == "" {
+		if email == "" || (username == "" && phone == "") {
 			email = existingEmail
 		}
-		return storeErr(t.QueryRow(ctx, `UPDATE users SET username=$2,email=$3,phone=$4 WHERE id=$1 RETURNING id,username,phone,email,role,created_at,auth_version`, input.UserID, input.Username, email, input.Phone).Scan(&user.ID, &user.Username, &user.Phone, &user.Email, &user.Role, &user.CreatedAt, &user.AuthVersion))
+		// email_verified_at belongs to the address: a new one starts unproven.
+		var provenAt *time.Time
+		if email != existingEmail {
+			switch {
+			case input.NewEmailCode != "":
+				ok, err := checkEmailCode(ctx, t, email, input.NewEmailCode, input.CodePepper, input.Now.UTC())
+				if err != nil {
+					return err
+				}
+				if !ok {
+					refused = domain.ErrEmailCodeInvalid
+					return nil
+				}
+				now := input.Now.UTC()
+				provenAt = &now
+			case !withPassword:
+				// Without a password, an unproven address would lock the
+				// holder out of email sign-in.
+				return domain.ErrEmailNotVerified
+			}
+		}
+		if err := t.QueryRow(ctx, `UPDATE users SET username=$2,email=$3,phone=COALESCE(NULLIF($4,''),phone),email_verified_at=CASE WHEN email=$3 THEN email_verified_at ELSE $5::timestamptz END WHERE id=$1 RETURNING id,username,COALESCE(phone,''),email,role,created_at,auth_version`, input.UserID, input.Username, email, input.Phone, provenAt).Scan(&user.ID, &user.Username, &user.Phone, &user.Email, &user.Role, &user.CreatedAt, &user.AuthVersion); err != nil {
+			return storeErr(err)
+		}
+		if input.EmailCode != "" {
+			if err := deleteEmailCode(ctx, t, existingEmail); err != nil {
+				return err
+			}
+		}
+		if email != existingEmail && input.NewEmailCode != "" {
+			return deleteEmailCode(ctx, t, email)
+		}
+		return nil
 	})
+	if err == nil {
+		err = refused
+	}
+	if err != nil {
+		return domain.User{}, err
+	}
 	user.Email = publicEmail(user.Email)
-	return user, err
+	return user, nil
 }
 
+// ListDevices lists the devices that are still signed in: not signed out
+// remotely, and holding a refresh token that is neither revoked nor expired.
+// A device that logged out itself, or whose tokens lapsed after 30 days
+// unused, is no longer a signed-in device and is left out.
 func (p *Postgres) ListDevices(ctx context.Context, user uuid.UUID) ([]domain.Device, error) {
-	rows, err := p.pool.Query(ctx, `SELECT id,install_id,last_seen_at,created_at FROM user_devices WHERE user_id=$1 ORDER BY last_seen_at DESC,id DESC`, user)
+	rows, err := p.pool.Query(ctx, `SELECT d.id,d.install_id,COALESCE(d.platform,''),COALESCE(d.model,''),COALESCE(d.app_version,''),COALESCE(d.virtual,''),d.last_seen_at,d.created_at FROM user_devices d
+		WHERE d.user_id=$1 AND d.signed_out_at IS NULL
+		AND EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.user_id=d.user_id AND r.install_id=d.install_id AND r.revoked_at IS NULL AND r.expires_at>now())
+		ORDER BY d.last_seen_at DESC,d.id DESC`, user)
 	if err != nil {
-		return nil, err
+		return nil, storeErr(err)
 	}
 	defer rows.Close()
 	out := []domain.Device{}
 	for rows.Next() {
 		var d domain.Device
-		if err := rows.Scan(&d.ID, &d.InstallID, &d.LastSeenAt, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.InstallID, &d.Platform, &d.Model, &d.AppVersion, &d.Virtual, &d.LastSeenAt, &d.CreatedAt); err != nil {
 			return nil, storeErr(err)
 		}
 		out = append(out, d)

@@ -20,6 +20,7 @@ import (
 
 	"translator-agent/internal/ast"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
 
 const (
@@ -118,11 +119,21 @@ func (f *fakeSession) Finish(context.Context) error {
 	f.finishCalls++
 	return nil
 }
+func (f *fakeSession) finishes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.finishCalls
+}
 func (f *fakeSession) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed = true
 	return nil
+}
+func (f *fakeSession) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
 }
 
 func testHTTPServer(client ast.Client) *httptest.Server {
@@ -623,7 +634,7 @@ func TestVolcengineStartFieldsAreParsedAndForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := parseStart(payload, false)
+	parsed, err := parseStart(payload, false, speechlang.Default())
 	if err != nil {
 		t.Fatalf("parseStart() error = %v", err)
 	}
@@ -678,7 +689,7 @@ func TestStartParsingAndLanguageValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := parseStart(payload, false); err != nil {
+		if _, err := parseStart(payload, false, speechlang.Default()); err != nil {
 			t.Fatalf("language %q should be accepted: %v", language, err)
 		}
 	}
@@ -691,6 +702,7 @@ func TestStartParsingAndLanguageValidation(t *testing.T) {
 		{"targetAudioRate": 8000},
 		{"userId": testUserID},
 		{"extra": true},
+		{"supportsCompletedTurns": "true"},
 	}
 	for _, update := range tests {
 		ts := testHTTPServer(&fakeClient{})
@@ -724,10 +736,10 @@ func TestPCMSizeFinishAndDisconnect(t *testing.T) {
 	}
 	_ = conn.CloseNow()
 	deadline := time.Now().Add(time.Second)
-	for !fake.session.closed && time.Now().Before(deadline) {
+	for !fake.session.isClosed() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if !fake.session.closed {
+	if !fake.session.isClosed() {
 		t.Fatal("AST session was not closed after client disconnect")
 	}
 }
@@ -755,7 +767,50 @@ func TestFinishIsIdempotent(t *testing.T) {
 	}
 }
 
+// A phone that was offline for a moment delivers seconds of speech at once.
+func TestABurstLongerThanTheQueueIsNotLost(t *testing.T) {
+	const frames = 3 * QueueCapacity
+	session := &fakeSession{blockAudio: make(chan struct{})}
+	ts := testHTTPServer(&fakeClient{session: session})
+	defer ts.Close()
+	conn := dial(t, ts.URL, "http://localhost:5173")
+	defer conn.CloseNow()
+	start(t, conn, nil)
+	readEvent(t, conn)
+	time.AfterFunc(200*time.Millisecond, func() { close(session.blockAudio) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := range frames {
+		frame := make([]byte, PCMFrameBytes)
+		frame[0] = byte(i)
+		if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"finish"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for session.finishes() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("the session never finished")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if len(session.audio) != frames {
+		t.Fatalf("%d frames arrived, want %d", len(session.audio), frames)
+	}
+	for i, frame := range session.audio {
+		if frame[0] != byte(i) {
+			t.Fatalf("frame %d is out of order", i)
+		}
+	}
+}
+
 func TestQueueOverflow(t *testing.T) {
+	queueWait = 50 * time.Millisecond
+	defer func() { queueWait = defaultQueueWait }()
 	fake := &fakeClient{session: &fakeSession{blockAudio: make(chan struct{})}}
 	ts := testHTTPServer(fake)
 	defer ts.Close()
@@ -861,5 +916,59 @@ func signSessionTokenClaims(t *testing.T, key []byte, issuer, audience string, e
 }
 
 func stringPointer(value string) *string { return &value }
+
+type completedTurnClient struct {
+	t              *testing.T
+	wantCapability bool
+}
+
+func (c completedTurnClient) Start(_ context.Context, request ast.StartRequest, sink ast.EventSink) (ast.Session, error) {
+	if request.SupportsCompletedTurns != c.wantCapability {
+		c.t.Errorf("AST capability = %v, want %v", request.SupportsCompletedTurns, c.wantCapability)
+	}
+	sink.Emit(ast.Event{Type: "turn_completed", CompletionID: "source-item", SourceText: "private source body", TranslatedText: "private translated body"})
+	sink.Emit(ast.Event{Type: "source_final", Message: "legacy source"})
+	sink.Emit(ast.Event{Type: "finished"})
+	return &fakeSession{}, nil
+}
+
+func TestCompletedTurnsRequireExplicitClientCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		updates   map[string]any
+		supported bool
+	}{
+		{name: "absent"},
+		{name: "false", updates: map[string]any{"supportsCompletedTurns": false}},
+		{name: "true", updates: map[string]any{"supportsCompletedTurns": true}, supported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			ts := httptest.NewServer(New(Options{ASTClient: completedTurnClient{t: t, wantCapability: tc.supported}, Logger: slog.New(slog.NewTextHandler(&logs, nil))}).Handler())
+			defer ts.Close()
+			conn := dial(t, ts.URL, "http://localhost:5173")
+			defer conn.CloseNow()
+			start(t, conn, tc.updates)
+			if event := readEvent(t, conn); event.Type != "ready" {
+				t.Fatalf("got %#v, want ready", event)
+			}
+			if tc.supported {
+				event := readEvent(t, conn)
+				if event.Type != "turn_completed" || event.CompletionID != "source-item" || event.SourceText != "private source body" || event.TranslatedText != "private translated body" {
+					t.Fatalf("completed wire event = %#v", event)
+				}
+			}
+			if event := readEvent(t, conn); event.Type != "source_final" || event.Message != "legacy source" {
+				t.Fatalf("legacy event changed: %#v", event)
+			}
+			if event := readEvent(t, conn); event.Type != "finished" {
+				t.Fatalf("got %#v, want finished", event)
+			}
+			if strings.Contains(logs.String(), "private source body") || strings.Contains(logs.String(), "private translated body") {
+				t.Fatal("completion body logged")
+			}
+		})
+	}
+}
 
 var _ = errors.New

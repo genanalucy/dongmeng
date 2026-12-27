@@ -1,8 +1,13 @@
 package mail
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"io"
+	"mime"
+	stdmail "net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -97,4 +102,38 @@ func TestSMTPRegistrationCodeSenderReturnsTransportFailure(t *testing.T) {
 
 func validSMTPConfig() SMTPConfig {
 	return SMTPConfig{Host: "127.0.0.1", Port: 25, From: "no-reply@verba.example", ConnectTimeout: time.Second, SendTimeout: time.Second}
+}
+
+func TestSendSignInCodeSendsAnASCIIMessage(t *testing.T) {
+	transport := &fakeTransport{}
+	sender, err := NewSMTPRegistrationCodeSender(validSMTPConfig(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.SendSignInCode(context.Background(), "user@example.com", "012345"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range transport.message {
+		if b > 126 {
+			t.Fatalf("message is not ASCII: %q", transport.message)
+		}
+	}
+	message, err := stdmail.ReadMessage(bytes.NewReader(transport.message))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := new(mime.WordDecoder).DecodeHeader(message.Header.Get("Subject"))
+	if err != nil || subject != "LiveTrans 登录验证码" || strings.Contains(subject, "012345") {
+		t.Fatalf("subject = %q, %v", subject, err)
+	}
+	body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, message.Body))
+	if err != nil || !strings.Contains(string(body), "LiveTrans 登录验证码：012345") || !strings.Contains(string(body), "10 分钟内有效") {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	if err := sender.SendSignInCode(context.Background(), "user@example.com\r\nBcc: x@example.com", "012345"); err == nil {
+		t.Fatal("a header injection was accepted")
+	}
+	if err := sender.SendSignInCode(context.Background(), "user@example.com", "12345a"); err == nil {
+		t.Fatal("a malformed code was accepted")
+	}
 }

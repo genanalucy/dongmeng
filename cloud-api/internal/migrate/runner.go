@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,7 @@ import (
 const (
 	ledgerTable           = "schema_migrations"
 	migrationAdvisoryLock = int64(402860951630942811)
+	migrationLockRetry    = 200 * time.Millisecond
 )
 
 var (
@@ -241,8 +243,22 @@ func Run(ctx context.Context, config Config) error {
 	if serverVersion < 150000 {
 		return unsupportedServerVersionFailure()
 	}
-	if _, err := connection.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLock); err != nil {
-		return databaseFailureFor("runner.acquire-advisory-lock", err)
+	// Waiting inside pg_advisory_lock would hold a snapshot, and the CREATE
+	// INDEX CONCURRENTLY of the runner that has the lock waits for every older
+	// snapshot: PostgreSQL then ends one of the two as a deadlock.
+	for {
+		var locked bool
+		if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", migrationAdvisoryLock).Scan(&locked); err != nil {
+			return databaseFailureFor("runner.acquire-advisory-lock", err)
+		}
+		if locked {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return databaseFailureFor("runner.acquire-advisory-lock", ctx.Err())
+		case <-time.After(migrationLockRetry):
+		}
 	}
 	defer func() {
 		_, _ = connection.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", migrationAdvisoryLock)
@@ -327,13 +343,28 @@ func loadApplied(ctx context.Context, database queryer, ledger string) (map[stri
 	return applied, rows.Err()
 }
 
+// matches reports whether an applied checksum belongs to this migration. Git
+// may check the same file out with LF or CRLF line endings, depending on the
+// machine, so a file that differs in nothing else is still the same migration.
+func (m migration) matches(checksum string) bool {
+	if m.Checksum == checksum {
+		return true
+	}
+	lf := strings.ReplaceAll(m.SQL, "\r\n", "\n")
+	return checksum == sqlChecksum(lf) || checksum == sqlChecksum(strings.ReplaceAll(lf, "\n", "\r\n"))
+}
+
+func sqlChecksum(sql string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(sql)))
+}
+
 func verifyApplied(migrations []migration, applied map[string]string) error {
 	for version, checksum := range applied {
 		found := false
 		for _, candidate := range migrations {
 			if candidate.Version == version {
 				found = true
-				if candidate.Checksum != checksum {
+				if !candidate.matches(checksum) {
 					return fmt.Errorf("migration checksum mismatch for version %s", version)
 				}
 				break
@@ -461,12 +492,11 @@ func discoverMigrations(directory string) ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid concurrent migration %s", entry.Name())
 		}
-		digest := sha256.Sum256(contents)
 		migrations = append(migrations, migration{
 			Version:            match[1],
 			Name:               entry.Name(),
 			SQL:                string(contents),
-			Checksum:           fmt.Sprintf("%x", digest),
+			Checksum:           sqlChecksum(string(contents)),
 			OutsideTransaction: outsideTransaction,
 			ConcurrentIndex:    concurrentIndex,
 		})

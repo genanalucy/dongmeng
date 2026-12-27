@@ -27,6 +27,20 @@ EMAIL_VERIFICATION_RATE_LIMIT_SECRET=<至少 32 字节的独立随机值>
 
 `EMAIL_VERIFICATION_RATE_LIMIT_SECRET` 必须与 token 密钥不同。使用 root 的安全随机源直接在 EC2 写入；不要经过本地 shell 历史、聊天、Git 或远程命令参数传递。修改前先以 root 创建带时间戳的、受限权限的备份。重启前通过 `systemd` 的环境文件读取方式验证权限和语法，不打印变量值。
 
+### 邮箱验证码登录
+
+`POST /api/v1/auth/email-codes` 用同一套本机 SMTP，但有自己的开关和密钥，与上面的 `EMAIL_VERIFICATION_*` 无关：
+
+```ini
+EMAIL_SIGN_IN_ENABLED=true
+EMAIL_SIGN_IN_SECRET=<至少 32 字节的独立随机值>
+SMTP_HOST=127.0.0.1
+SMTP_PORT=25
+SMTP_FROM=<经批准的发件人地址>
+```
+
+先执行迁移 `000024_email_sign_in`，再换程序，最后才打开开关。发不出邮件时接口返回 `503 email_delivery_failed`，日志只记请求编号，不记邮箱和验证码。
+
 ## Postfix 配置与验收
 
 1. 安装并启用发行版的 `postfix.service`，不用容器或自建监听包装器。
