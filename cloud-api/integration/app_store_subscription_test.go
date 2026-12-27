@@ -230,6 +230,11 @@ func TestAppStoreSubscriptionFollowsTheLastPurchase(t *testing.T) {
 		{"the renewal comes first", []step{{"b", "pro", 61, 91, 0, 60}, {"a", "max", 31, 61, 0, 31}}, "max", 91, 31},
 		{"upgrade after an early renewal", []step{{"a", "pro", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 59}, {"c", "max", 60, 425, 0, 60}}, "max", 425, 31},
 		{"and the replaced renewal again", []step{{"a", "pro", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 59}, {"c", "max", 60, 425, 0, 60}, {"b", "pro", 61, 91, 0, 59}}, "max", 425, 31},
+		{"the upgrade arrives late", []step{{"a", "pro", 29, 59, 0, 29}, {"b", "pro", 59, 89, 0, 57}, {"c", "max", 58, 423, 0, 58}}, "max", 423, 29},
+		{"only the renewal known, then an upgrade", []step{{"b", "pro", 61, 91, 0, 59}, {"c", "max", 60, 425, 0, 60}}, "max", 425, 60},
+		{"only the renewal known", []step{{"b", "pro", 61, 91, 0, 60}}, "pro", 91, 60},
+		{"an old yearly copy during an early renewal", []step{{"y", "pro", 0, 365, 0, 0}, {"a", "max", 31, 61, 0, 31}, {"b", "max", 61, 91, 0, 60}, {"y", "pro", 0, 365, 0, 0}}, "max", 91, 0},
+		{"a refund of it", []step{{"y", "pro", 0, 365, 0, 0}, {"a", "max", 31, 61, 0, 31}, {"b", "max", 61, 91, 0, 60}, {"y", "pro", 0, 365, 60, 60}}, "max", 91, 0},
 		{"the running period sent again", []step{{"a", "max", 31, 61, 0, 31}, {"b", "pro", 61, 91, 0, 60}, {"a", "max", 31, 61, 0, 31}}, "max", 91, 31},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -243,6 +248,9 @@ func TestAppStoreSubscriptionFollowsTheLastPurchase(t *testing.T) {
 			current, err := f.db.CurrentAppStoreSubscription(f.ctx, user, f.now)
 			if err != nil || current.Plan != test.plan {
 				t.Fatalf("plan shown = %q, %v", current.Plan, err)
+			}
+			if test.name == "downgrade renewed early" && current.ProductID != "" {
+				t.Fatalf("product shown = %q", current.ProductID)
 			}
 			if quota, err := f.db.QuotaEntitlement(f.ctx, user, f.now); err != nil || quota.Plan != test.plan {
 				t.Fatalf("plan counted = %q, %v", quota.Plan, err)

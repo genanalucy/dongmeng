@@ -15,6 +15,11 @@ import (
 // early does not change it yet.
 const currentPlanSQL = `CASE WHEN a.period_starts_at>$2 THEN COALESCE(a.previous_plan,a.plan) ELSE a.plan END`
 
+// Until such a renewal begins its product does not describe the current plan.
+var currentSubscriptionColumns = strings.NewReplacer(
+	"product_id,plan", `CASE WHEN a.period_starts_at>$2 AND a.previous_plan<>a.plan THEN '' ELSE a.product_id END,`+currentPlanSQL,
+).Replace(appStoreSubscriptionColumns)
+
 func optionalTime(value time.Time) *time.Time {
 	if value.IsZero() {
 		return nil
@@ -115,8 +120,13 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 		}
 
 		if !found {
+			// A renewal dated tomorrow belongs to a period that is running.
+			starts := purchased
+			if starts.After(now) {
+				starts = now
+			}
 			var entitlementID uuid.UUID
-			if err := t.QueryRow(ctx, `INSERT INTO entitlements(user_id,kind,starts_at,expires_at) VALUES($1,'subscription',$2,$3) RETURNING id`, owner, purchased, expires).Scan(&entitlementID); err != nil {
+			if err := t.QueryRow(ctx, `INSERT INTO entitlements(user_id,kind,starts_at,expires_at) VALUES($1,'subscription',$2,$3) RETURNING id`, owner, starts, expires).Scan(&entitlementID); err != nil {
 				return storeErr(err)
 			}
 			if revoked != nil {
@@ -125,8 +135,8 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 				}
 			}
 			row := t.QueryRow(ctx, `INSERT INTO app_store_subscriptions(original_transaction_id,user_id,entitlement_id,product_id,plan,environment,latest_transaction_id,purchased_at,period_starts_at,expires_at,revoked_at,created_at,updated_at,latest_signed_at)
-				VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$11,$12) RETURNING `+appStoreSubscriptionColumns,
-				x.OriginalTransactionID, owner, entitlementID, x.ProductID, x.Plan, x.Environment, x.TransactionID, purchased, expires, revoked, now, optionalTime(x.SignedAt))
+				VALUES($1,$2,$3,$4,$5,$6,$7,$8,$13,$9,$10,$11,$11,$12) RETURNING `+appStoreSubscriptionColumns,
+				x.OriginalTransactionID, owner, entitlementID, x.ProductID, x.Plan, x.Environment, x.TransactionID, starts, expires, revoked, now, optionalTime(x.SignedAt), purchased)
 			result, err = scanAppStoreSubscription(row)
 			return err
 		}
@@ -153,8 +163,9 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 				expires = existing.ExpiresAt
 			}
 		case purchased.Before(boughtAt):
-			// Only an upgrade bought after an early renewal reaches past it.
-			stale = !early || !expires.After(boughtAt)
+			// Only an upgrade bought after an early renewal was made, however
+			// late it arrives, comes after it.
+			stale = signedAt == nil || !purchased.After(*signedAt) || !expires.After(boughtAt)
 		case purchased.Equal(boughtAt):
 			stale = expires.Before(existing.ExpiresAt)
 		default:
@@ -176,8 +187,8 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 			_, err := t.Exec(ctx, `UPDATE app_store_subscriptions SET updated_at=GREATEST(updated_at,$2),latest_signed_at=CASE WHEN $3 THEN GREATEST(latest_signed_at,$4) ELSE latest_signed_at END WHERE original_transaction_id=$1`, x.OriginalTransactionID, now, same, optionalTime(x.SignedAt))
 			return storeErr(err)
 		}
-		if _, err := t.Exec(ctx, `UPDATE entitlements SET expires_at=$3, revoked_at=CASE WHEN $4::timestamptz IS NULL THEN NULL ELSE GREATEST($4::timestamptz,created_at) END WHERE id=$1 AND user_id=$2`,
-			existing.EntitlementID, owner, expires, revoked); err != nil {
+		if _, err := t.Exec(ctx, `UPDATE entitlements SET starts_at=LEAST(starts_at,$5), expires_at=$3, revoked_at=CASE WHEN $4::timestamptz IS NULL THEN NULL ELSE GREATEST($4::timestamptz,created_at) END WHERE id=$1 AND user_id=$2`,
+			existing.EntitlementID, owner, expires, revoked, purchased); err != nil {
 			return storeErr(err)
 		}
 		// A new transaction starts a billing period at its own purchase date.
@@ -189,7 +200,7 @@ func (p *Postgres) ApplyAppStoreTransaction(ctx context.Context, x domain.ApplyA
 			}
 		}
 		row := t.QueryRow(ctx, `UPDATE app_store_subscriptions SET product_id=$2,plan=$3,environment=$4,latest_transaction_id=$5,expires_at=$6,revoked_at=$7,updated_at=GREATEST(updated_at,$8),
-			period_starts_at=$9,previous_plan=CASE WHEN $10 THEN previous_plan ELSE $11 END,latest_signed_at=$12
+			period_starts_at=$9,purchased_at=LEAST(purchased_at,$9),previous_plan=CASE WHEN $10 THEN previous_plan ELSE $11 END,latest_signed_at=$12
 			WHERE original_transaction_id=$1 RETURNING `+appStoreSubscriptionColumns,
 			x.OriginalTransactionID, x.ProductID, x.Plan, x.Environment, x.TransactionID, expires, revoked, now, boughtAt, same, previousPlan, optionalTime(x.SignedAt))
 		result, err = scanAppStoreSubscription(row)
@@ -224,7 +235,7 @@ func moveAppStoreSubscription(ctx context.Context, t pgx.Tx, original string, to
 // CurrentAppStoreSubscription returns the best active subscription (Max over
 // Pro, then the latest expiry), or ErrNotFound when the account has none.
 func (p *Postgres) CurrentAppStoreSubscription(ctx context.Context, userID uuid.UUID, now time.Time) (domain.AppStoreSubscription, error) {
-	return scanAppStoreSubscription(p.pool.QueryRow(ctx, `SELECT `+strings.Replace(appStoreSubscriptionColumns, "plan", currentPlanSQL, 1)+` FROM app_store_subscriptions a
+	return scanAppStoreSubscription(p.pool.QueryRow(ctx, `SELECT `+currentSubscriptionColumns+` FROM app_store_subscriptions a
 		WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>$2
 		ORDER BY CASE `+currentPlanSQL+` WHEN 'max' THEN 2 ELSE 1 END DESC, expires_at DESC LIMIT 1`, userID, now.UTC()))
 }
