@@ -399,20 +399,55 @@ func TestRunningConnectionReportsSpeechInSteps(t *testing.T) {
 			t.Fatalf("after %d s the Cloud was told %#v, want %d s", seconds, got, want)
 		}
 	}
-	check(4, 0)
-	check(5, 5)
+	check(0, 0)
+	check(1, 1)
+	check(5, 0)
+	check(6, 6)
 	check(9, 0)
 	authorizer.mu.Lock()
 	authorizer.err = cloudauth.ErrUnavailable
 	authorizer.mu.Unlock()
-	check(10, 10)
+	check(11, 11)
 	authorizer.mu.Lock()
 	authorizer.err = nil
 	authorizer.mu.Unlock()
-	check(11, 11)
-	check(12, 0)
+	check(12, 12)
+	check(13, 0)
 	s.reportRemainingAudio("token", meter)
-	if got := authorizer.reported(); got.Seconds != 12 {
-		t.Fatalf("the last report was %#v, want 12 s", got)
+	if got := authorizer.reported(); got.Seconds != 13 {
+		t.Fatalf("the last report was %#v, want 13 s", got)
+	}
+}
+
+// Nothing makes up for the last report, so it outlasts a Cloud restart, but
+// not the Agent's own shutdown.
+func TestLastReportIsRepeatedUntilTheCloudAnswers(t *testing.T) {
+	old := finalReportRetry
+	finalReportRetry = 20 * time.Millisecond
+	defer func() { finalReportRetry = old }()
+	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}, err: cloudauth.ErrUnavailable}
+	s := &Server{cloudAuthorizer: authorizer, governance: GovernanceTimings{Timeout: time.Second}, drain: newDrainState()}
+	meter := newAudioMeter()
+	meter.frames.Store(25)
+	time.AfterFunc(30*time.Millisecond, func() {
+		authorizer.mu.Lock()
+		defer authorizer.mu.Unlock()
+		authorizer.err = nil
+	})
+	s.reportRemainingAudio("token", meter)
+	if got := meter.acknowledged.Load(); got != 2 {
+		t.Fatalf("acknowledged %d s, want 2", got)
+	}
+
+	authorizer.err = cloudauth.ErrUnavailable
+	finalReportRetry = time.Minute
+	close(s.drain.cutOff)
+	meter.frames.Store(50)
+	done := make(chan struct{})
+	go func() { defer close(done); s.reportRemainingAudio("token", meter) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the last report held up the shutdown")
 	}
 }

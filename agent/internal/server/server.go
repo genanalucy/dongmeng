@@ -305,11 +305,19 @@ func (m *audioMeter) seconds() int {
 // allowance, while the authorization itself stays once per interval.
 const audioReportStep = 5
 
+// The last report of a connection has no later one to make up for it, and the
+// Cloud may be restarting just then.
+const finalReportAttempts = 4
+
+// finalReportRetry is a variable for the tests only.
+var finalReportRetry = time.Second
+
 // authorizeRunning re-authorizes a running connection and reports its speech
-// total once at least audioReportStep seconds are new.
+// total once at least audioReportStep seconds are new. The first second is
+// reported at once: that is how the Cloud knows the session is in use.
 func (s *Server) authorizeRunning(ctx context.Context, sessionToken string, meter *audioMeter) (cloudauth.Decision, error) {
 	seconds := meter.seconds()
-	if int64(seconds)-meter.acknowledged.Load() < audioReportStep {
+	if acknowledged := meter.acknowledged.Load(); acknowledged > 0 && int64(seconds)-acknowledged < audioReportStep {
 		seconds = 0
 	}
 	return s.authorizeSession(ctx, sessionToken, meter.connectionID, seconds, meter)
@@ -329,10 +337,23 @@ func (s *Server) authorizeSession(ctx context.Context, sessionToken, connectionI
 
 // reportRemainingAudio sends what the last periodic check did not cover, for
 // example a face-to-face turn shorter than one interval. The connection is
-// already over, so the answer does not matter.
+// already over, so the answer does not matter. The Cloud keeps the highest
+// total of a connection, so a repeated report counts once.
 func (s *Server) reportRemainingAudio(sessionToken string, meter *audioMeter) {
-	if seconds := meter.seconds(); int64(seconds) > meter.acknowledged.Load() {
-		_, _ = s.authorizeSession(context.Background(), sessionToken, meter.connectionID, seconds, meter)
+	seconds := meter.seconds()
+	if int64(seconds) <= meter.acknowledged.Load() {
+		return
+	}
+	for attempt := 1; ; attempt++ {
+		_, err := s.authorizeSession(context.Background(), sessionToken, meter.connectionID, seconds, meter)
+		if err == nil || attempt == finalReportAttempts {
+			return
+		}
+		select {
+		case <-time.After(finalReportRetry):
+		case <-s.drain.cutOff:
+			return
+		}
 	}
 }
 
