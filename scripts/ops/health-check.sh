@@ -45,6 +45,9 @@ send() {
   esac || { printf 'health-check: the message was refused\n' >&2; return 1; }
 }
 
+# languages URL: the version of the language list that a service uses.
+languages() { curl --silent --fail --max-time 5 "$1" | grep -oE '"(languages_)?version": *"[0-9a-f]+"' | grep -oE '[0-9a-f]{12}'; }
+
 reachable() { curl --silent --fail --max-time 5 --output /dev/null "$1"; }
 
 # count UNIT PATTERN: matching log lines of the last five minutes.
@@ -60,13 +63,19 @@ stamp() {
 
 look() {
   local cloud_unit="${CLOUD_UNIT:-cloud-api.service}" agent_unit="${AGENT_UNIT:-translator-agent.service}"
-  local limit="${HEALTH_ERRORS_IN_5_MINUTES:-10}" used n path
+  local limit="${HEALTH_ERRORS_IN_5_MINUTES:-10}" used n path offered accepted
 
   reachable "${CLOUD_HEALTH_URL:-http://127.0.0.1:8080/readyz}" || problems[cloud]='账户服务（Cloud）没有响应，或者连不上数据库'
   reachable "${AGENT_HEALTH_URL:-http://127.0.0.1:18765/api/health}" || problems[agent]='翻译服务（Agent）没有响应'
   if [[ -n "${PUBLIC_HEALTH_URL:-}" ]]; then
     reachable "$PUBLIC_HEALTH_URL" || problems[public]='从公网地址访问不到服务'
   fi
+
+  # Older versions do not say, and then there is nothing to compare.
+  offered="$(languages "${CLOUD_LANGUAGES_URL:-http://127.0.0.1:8080/api/v1/languages}")"
+  accepted="$(languages "${AGENT_HEALTH_URL:-http://127.0.0.1:18765/api/health}")"
+  [[ -z "$offered" || -z "$accepted" || "$offered" == "$accepted" ]] ||
+    problems[languages]='账户服务和翻译服务的语言名单不一样，有些语言会开始不了。LIVETRANS_SPEECH_LANGUAGES 两边要填得一模一样'
 
   n="$(count "$cloud_unit" '"status":5[0-9][0-9]')"
   ((n < limit)) || problems[cloud_errors]="账户服务 5 分钟内出错 $n 次"

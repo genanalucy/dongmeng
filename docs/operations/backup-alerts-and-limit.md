@@ -58,6 +58,7 @@ SELECT setval(pg_get_serial_sequence('history_changes', 'cursor'), (SELECT COALE
 | Cloud `/readyz`、Agent `/api/health`、公网地址（可选） | 访问不到 |
 | Cloud 的 5xx、Agent 的翻译错误 | 5 分钟内 10 次 |
 | 翻译人数到上限、千问的连接次数用完 | 5 分钟内有 1 次 |
+| 两个服务的语言名单 | 不一样。App 会列出开始不了的语言，把 `LIVETRANS_SPEECH_LANGUAGES` 填成一样的再重启 |
 | 硬盘、内存 | 用了 80%、90% |
 | 备份 | 失败，或者超过 26 小时没有新的 |
 | 恢复检查 | 失败，或者超过 8 天没查 |

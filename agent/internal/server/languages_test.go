@@ -39,6 +39,28 @@ func TestDefaultWhitelistStillRejectsOtherCodes(t *testing.T) {
 	}
 }
 
+// The list chosen on 2026-12-28 for the next deployment: every pair starts.
+func TestEveryPairOfTheTwentyTwoStarts(t *testing.T) {
+	languages, err := speechlang.Parse("zh,en,fr,vi,ja,ko,es,pt,de,it,ru,ar,hi,id,ms,th,fil,tr,nl,pl,cs,sv")
+	if err != nil || len(languages.Codes()) != 22 {
+		t.Fatalf("%d languages, %v", len(languages.Codes()), err)
+	}
+	for _, source := range languages.Codes() {
+		for _, target := range languages.Codes() {
+			start, err := parseStart(startPayload(t, source, target), false, languages)
+			if source == target {
+				if err == nil {
+					t.Errorf("%s to itself was accepted", source)
+				}
+				continue
+			}
+			if err != nil || start.SourceLanguage != source || start.TargetLanguage != target {
+				t.Errorf("%s to %s: %+v, %v", source, target, start.StartRequest, err)
+			}
+		}
+	}
+}
+
 func TestServerZeroOptionsUseDefaultWhitelist(t *testing.T) {
 	ts := testHTTPServer(&fakeClient{})
 	defer ts.Close()

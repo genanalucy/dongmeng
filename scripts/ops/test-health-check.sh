@@ -14,7 +14,11 @@ while (($#)); do
   case "$1" in --data-binary) data="$2"; shift ;; http*) url="$1" ;; esac
   shift
 done
-if [[ -n "$url" ]]; then ! grep -qF -f "$WORK/down" <<<"$url" 2>/dev/null; exit; fi
+if [[ -n "$url" ]]; then
+  ! grep -qF -f "$WORK/down" <<<"$url" 2>/dev/null || exit
+  case "$url" in *languages) cat "$WORK/offered" ;; */api/health) cat "$WORK/accepted" ;; esac 2>/dev/null
+  exit 0
+fi
 url="$(cat)"
 if [[ "$url" == *heartbeat* ]]; then echo beat >>"$WORK/beats"; exit 0; fi
 [[ ! -e "$WORK/webhook-down" ]] || exit 22
@@ -70,6 +74,17 @@ rm "$work"/log-* "$work/backups/.last-backup-failure"; echo 40 >"$work/disk"; fr
 touch "$work/webhook-down"; run && bad 'an undelivered message must fail'
 rm "$work/webhook-down"; echo '{"code":19024,"msg":"no"}' >"$work/answer"; run && bad 'a refused message must fail'
 echo '{"code":0}' >"$work/answer"; before="$(sent)"; run; expect $((before + 1)) 'sent again'; [[ "$(last)" == *已恢复* ]] || bad 'recovery after a failure'
+
+# The two services must offer the same languages. An old version says nothing.
+before="$(sent)"
+echo '{"version":"0123456789ab","languages":[{"code":"zh"}]}' >"$work/offered"
+echo '{"status":"ok","service":"translator-agent"}' >"$work/accepted"
+run; run; expect "$before" 'an older translation service'
+echo '{"status":"ok","service":"translator-agent","languages_version":"0123456789ab"}' >"$work/accepted"
+run; run; expect "$before" 'the same languages'
+echo '{"status":"ok","service":"translator-agent","languages_version":"ba9876543210"}' >"$work/accepted"
+run; run; expect $((before + 1)) 'different languages'; [[ "$(last)" == *语言名单* ]] || bad 'languages text'
+rm "$work/offered" "$work/accepted"; run; expect $((before + 2)) 'the languages are the same again'
 
 for kind in dingtalk wecom; do
   echo '{"errcode":0,"errmsg":"ok"}' >"$work/answer"; ALERT_WEBHOOK_KIND=$kind run --test || bad "$kind"

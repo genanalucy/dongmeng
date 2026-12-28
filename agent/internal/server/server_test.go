@@ -228,7 +228,7 @@ func TestHealth(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if body["status"] != "ok" || body["service"] != "translator-agent" {
+	if body["status"] != "ok" || body["service"] != "translator-agent" || body["languages_version"] != speechlang.Default().Version() {
 		t.Fatalf("unexpected health payload: %#v", body)
 	}
 }

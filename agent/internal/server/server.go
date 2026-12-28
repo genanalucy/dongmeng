@@ -181,7 +181,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Vary", "Origin")
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"status":"ok","service":"translator-agent"}`))
+	// The Cloud publishes the same version at /api/v1/languages. When the two
+	// differ, the app offers languages that cannot be started.
+	_, _ = fmt.Fprintf(w, `{"status":"ok","service":"translator-agent","languages_version":%q}`, s.languages.Version())
 }
 
 func (s *Server) translate(w http.ResponseWriter, r *http.Request) {
@@ -698,7 +700,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		if errors.As(err, &qwenError) {
 			code = qwenError.Code
 			if qwenError.Upstream != "" {
-				s.logger.Info("agent event", "session", start.SessionID, "direction", direction, "event", "provider_refused", "error_code", code, "upstream_code", qwenError.Upstream)
+				s.logger.Info("agent event", "session", start.SessionID, "direction", direction, "event", "provider_refused", "upstream_code", qwenError.Upstream)
 			}
 		} else if errors.Is(err, ast.ErrCodecUnavailable) {
 			code = "AST_CODEC_UNAVAILABLE"
