@@ -132,6 +132,9 @@ type AuthorizationService struct {
 	// QuotaLimits turns monthly allowances on; Store must then also implement
 	// domain.QuotaStore.
 	QuotaLimits domain.QuotaLimits
+	// RunningQuota spares running translations most looks at the allowance;
+	// without it every check adds up the month.
+	RunningQuota *QuotaPace
 }
 
 type RegistrationResult struct {
@@ -249,7 +252,7 @@ func (s AuthorizationService) CreateTranslationSessionWithLanguages(ctx context.
 	if err != nil {
 		return TranslationGrant{}, err
 	}
-	if err := s.checkQuota(ctx, userID, 0, now); err != nil {
+	if _, err := s.checkQuota(ctx, userID, 0, now); err != nil {
 		return TranslationGrant{}, err
 	}
 	expiresAt := now.Add(ttl)

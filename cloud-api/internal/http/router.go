@@ -135,7 +135,7 @@ func NewRouter(options RouterOptions) http.Handler {
 	if options.Store == nil {
 		return router
 	}
-	service := auth.AuthorizationService{Store: options.Store, EntitlementLifecycle: options.Store, Tokens: options.Tokens, MaxConcurrentSessions: auth.TwoActiveTranslationSessionLimit, QuotaLimits: options.Config.QuotaLimits}
+	service := auth.AuthorizationService{Store: options.Store, EntitlementLifecycle: options.Store, Tokens: options.Tokens, MaxConcurrentSessions: auth.TwoActiveTranslationSessionLimit, QuotaLimits: options.Config.QuotaLimits, RunningQuota: auth.NewQuotaPace()}
 	api := api{store: options.Store, tokens: options.Tokens, authorizer: service, sessionAuthorizer: service, agentServiceToken: options.Config.AgentServiceToken, verification: verification, registrationVerification: registrationVerification, captcha: options.Captcha, historyCipher: options.HistoryCipher, logger: logger, now: now}
 	if options.AppleSignIn != nil {
 		api.apple = options.AppleSignIn

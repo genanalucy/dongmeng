@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"fmt"
+	"math"
+	"sync"
 	"time"
 
 	"github.com/dngmeng/cloud-api/internal/domain"
@@ -39,27 +41,116 @@ func (s AuthorizationService) AccountQuota(ctx context.Context, userID uuid.UUID
 
 // checkQuota refuses with domain.ErrQuotaExhausted once the allowance plus
 // grace is used up. It does nothing while allowances are off.
-func (s AuthorizationService) checkQuota(ctx context.Context, userID uuid.UUID, grace int64, now time.Time) error {
+func (s AuthorizationService) checkQuota(ctx context.Context, userID uuid.UUID, grace int64, now time.Time) (domain.AccountQuota, error) {
 	if len(s.QuotaLimits) == 0 {
-		return nil
+		return domain.AccountQuota{}, nil
 	}
 	quota, err := s.AccountQuota(ctx, userID, now)
 	if err != nil {
-		return err
+		return quota, err
 	}
 	if quota.Exhausted(grace) {
-		return domain.ErrQuotaExhausted
+		return quota, domain.ErrQuotaExhausted
 	}
-	return nil
+	return quota, nil
 }
 
-// CheckRunningQuota is checkQuota for a translation already under way.
+// quotaPaceMax bounds how late a refund or usage that another Cloud process
+// recorded is seen.
+const quotaPaceMax = 30 * time.Second
+
+// QuotaPace spares running translations most looks at the allowance. Every
+// speaker is checked once a second, and adding up a busy month takes tens of
+// milliseconds: 100 of them would keep three processors occupied. Everything
+// the Agents report passes here, so counting on from the last look tells when
+// the allowance can have run out, however fast a client sends.
+type QuotaPace struct {
+	mu       sync.Mutex
+	accounts map[uuid.UUID]*accountPace
+	swept    time.Time
+}
+
+type accountPace struct {
+	connections map[uuid.UUID]int // seconds each connection reported so far
+	reported    int64             // their growth, the first report counted whole
+	limit       int64             // reported at which the allowance has run out
+	until       time.Time
+}
+
+func NewQuotaPace() *QuotaPace { return &QuotaPace{accounts: map[uuid.UUID]*accountPace{}} }
+
+func (p *QuotaPace) report(user, connection uuid.UUID, seconds int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// An account nobody looked at yet has nothing to count on from.
+	if x := p.accounts[user]; x != nil && seconds > x.connections[connection] {
+		x.reported += int64(seconds - x.connections[connection])
+		x.connections[connection] = seconds
+	}
+}
+
+// resting reports whether no look is needed, and otherwise what was reported
+// before the look that follows.
+func (p *QuotaPace) resting(user uuid.UUID, now time.Time) (bool, int64) {
+	if p == nil {
+		return false, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	x := p.accounts[user]
+	if x == nil {
+		// Counting starts before the look, so nothing in between is missed.
+		x = &accountPace{connections: map[uuid.UUID]int{}, until: now}
+		p.accounts[user] = x
+	}
+	return now.Before(x.until) && x.reported < x.limit, x.reported
+}
+
+func (p *QuotaPace) rest(user uuid.UUID, before, left int64, now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if x := p.accounts[user]; x != nil {
+		x.limit, x.until = before+left, now.Add(quotaPaceMax)
+	}
+	if now.Sub(p.swept) < quotaPaceMax {
+		return
+	}
+	p.swept = now
+	for id, x := range p.accounts {
+		// Later than any look still under way.
+		if now.Sub(x.until) > 2*quotaPaceMax {
+			delete(p.accounts, id)
+		}
+	}
+}
+
+// CheckRunningQuota is checkQuota for a translation already under way. It
+// looks again only when the allowance could have run out since the last look.
 func (s AuthorizationService) CheckRunningQuota(ctx context.Context, claims Claims, now time.Time) error {
 	userID, err := uuid.Parse(claims.Subject)
 	if err != nil {
 		return domain.ErrUnauthorized
 	}
-	return s.checkQuota(ctx, userID, domain.QuotaGraceSeconds, now)
+	resting, before := s.RunningQuota.resting(userID, now)
+	if resting {
+		return nil
+	}
+	quota, err := s.checkQuota(ctx, userID, domain.QuotaGraceSeconds, now)
+	if err != nil {
+		return err
+	}
+	left := quota.SecondsTotal + domain.QuotaGraceSeconds - quota.SecondsUsed
+	if quota.SecondsTotal == 0 { // no limit
+		left = math.MaxInt32
+	}
+	s.RunningQuota.rest(userID, before, left, now)
+	return nil
 }
 
 // RecordSessionAudio stores the speech seconds one Agent connection measured
@@ -83,5 +174,6 @@ func (s AuthorizationService) RecordSessionAudio(ctx context.Context, token stri
 	if userErr != nil || sessionErr != nil || jtiErr != nil {
 		return domain.ErrUnauthorized
 	}
+	s.RunningQuota.report(userID, connection, seconds)
 	return store.RecordSessionAudio(ctx, userID, sessionID, jti, connection, seconds, now.UTC())
 }
