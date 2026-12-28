@@ -23,7 +23,7 @@ import (
 const (
 	defaultAddress            = ":8080"
 	defaultDatabaseTimeout    = 2 * time.Second
-	defaultShutdownTimeout    = 10 * time.Second
+	defaultShutdownTimeout    = 3 * time.Second // running translations survive about 2 seconds without the Cloud
 	defaultReadTimeout        = 10 * time.Second
 	defaultReadHeaderTimeout  = 5 * time.Second
 	defaultWriteTimeout       = 15 * time.Second

@@ -16,7 +16,7 @@
 
 ## Cloud 重启时正在处理的请求
 
-收到 `SIGTERM` 后不再接新请求，正在处理的做完再退出，最多等 10 秒（`SHUTDOWN_TIMEOUT`），到点才取消。日志有一行 `cloud-api finished its requests`。用 Docker 的话同样设 `stop_grace_period: 20s`。
+收到 `SIGTERM` 后不再接新请求，正在处理的做完再退出，最多等 3 秒（`SHUTDOWN_TIMEOUT`），到点才取消，App 会自己重传。不要调大：Cloud 停着超过 2 秒，正在进行的翻译都会断开重连一次。日志有一行 `cloud-api finished its requests`。用 Docker 的话同样设 `stop_grace_period: 20s`。
 
 ## 翻译有多快
 
