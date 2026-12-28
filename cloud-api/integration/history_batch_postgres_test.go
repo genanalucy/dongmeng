@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -202,6 +203,59 @@ func TestHistoryPushBatch(t *testing.T) {
 		}
 		if total != 30 || liveTurns(t, owner) != domain.HistoryMaxLiveTurns {
 			t.Fatalf("accepted %d, live %d", total, liveTurns(t, owner))
+		}
+	})
+
+	// A device asks for what comes after the last cursor it saw. If a push that
+	// took a lower cursor could commit after one with a higher cursor, the
+	// device would never hear of it.
+	t.Run("a device pulling while others push misses nothing", func(t *testing.T) {
+		owner := user(t, "batch-pulling")
+		const devices, pushes, size = 4, 25, 3
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var pushing sync.WaitGroup
+			for range devices {
+				// Each device has its own conversation: sharing one would make
+				// them wait for its row and hide a missing per-account lock.
+				session := uuid.New()
+				pushing.Add(1)
+				go func() {
+					defer pushing.Done()
+					for range pushes {
+						if _, err := db.ApplyHistoryOperations(ctx, []domain.HistoryOperationParams{turn(owner, session), turn(owner, session), turn(owner, session)}); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}()
+			}
+			pushing.Wait()
+		}()
+		var after int64
+		pulled := 0
+		for finished := false; ; {
+			changes, err := db.ListHistoryChanges(ctx, owner, after, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(changes) > 0 {
+				pulled += len(changes)
+				after = changes[len(changes)-1].Cursor
+				continue
+			}
+			if finished {
+				break
+			}
+			select {
+			case <-done:
+				finished = true
+			default:
+			}
+		}
+		if want := devices * pushes * size; liveTurns(t, owner) != want || pulled != want {
+			t.Fatalf("pulled %d of %d stored sentences, want %d", pulled, liveTurns(t, owner), want)
 		}
 	})
 
