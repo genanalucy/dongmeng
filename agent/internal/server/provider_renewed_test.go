@@ -1,12 +1,10 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,7 +25,7 @@ func (renewingProvider) Start(_ context.Context, _ ast.StartRequest, sink ast.Ev
 // A new provider connection is the operator's business, and so is the
 // provider's own error code. The client hears of neither.
 func TestARenewedProviderConnectionStaysInTheLog(t *testing.T) {
-	var log logBuffer
+	var log syncBuffer
 	ts := httptest.NewServer(New(Options{ASTClient: renewingProvider{}, Logger: slog.New(slog.NewJSONHandler(&log, nil))}).Handler())
 	conn := dial(t, ts.URL, "http://localhost:5173")
 	start(t, conn, nil)
@@ -45,24 +43,6 @@ func TestARenewedProviderConnectionStaysInTheLog(t *testing.T) {
 	}
 }
 
-// logBuffer is read while the server still writes to it.
-type logBuffer struct {
-	mu   sync.Mutex
-	text bytes.Buffer
-}
-
-func (b *logBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.text.Write(p)
-}
-
-func (b *logBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.text.String()
-}
-
 type meteredSession struct{ fakeSession }
 
 func (*meteredSession) Usage() ast.Usage {
@@ -76,7 +56,7 @@ func (meteredProvider) Start(context.Context, ast.StartRequest, ast.EventSink) (
 }
 
 func TestWhatATranslationUsedIsInTheLog(t *testing.T) {
-	var log logBuffer
+	var log syncBuffer
 	ts := httptest.NewServer(New(Options{ASTClient: meteredProvider{}, Logger: slog.New(slog.NewTextHandler(&log, nil))}).Handler())
 	conn := dial(t, ts.URL, "http://localhost:5173")
 	start(t, conn, nil)
