@@ -266,3 +266,33 @@ func TestQwenReadsTheCodeInsideAnError(t *testing.T) {
 		server.Close()
 	}
 }
+
+// The audio can fail to go out just before Qwen's reason for hanging up is
+// read. Deciding too early would end the translation instead of renewing it.
+func TestAFailedWriteWaitsForTheReason(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, test := range map[string]struct {
+		ctx      context.Context
+		end      func(*qwenSession)
+		noSpeech bool
+		atMost   time.Duration
+	}{
+		"no speech":       {context.Background(), func(s *qwenSession) { s.quitWithoutSpeech(); close(s.done) }, true, qwenEndWait},
+		"another reason":  {context.Background(), func(s *qwenSession) { close(s.done) }, false, qwenEndWait},
+		"no reason":       {context.Background(), func(*qwenSession) {}, false, 3 * qwenEndWait},
+		"the client left": {gone, func(*qwenSession) {}, false, qwenEndWait / 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := &qwenSession{done: make(chan struct{}), renewable: true}
+			began := time.Now()
+			time.AfterFunc(50*time.Millisecond, func() { test.end(session) })
+			if got := session.endsWithoutSpeech(test.ctx); got != test.noSpeech {
+				t.Errorf("no speech = %v", got)
+			}
+			if took := time.Since(began); took > test.atMost {
+				t.Errorf("took %v", took)
+			}
+		})
+	}
+}
