@@ -88,8 +88,9 @@ type qwenSteadySession struct {
 	turn   sync.Mutex // one SendAudio, Finish or renewal at a time
 	recent [][]byte
 
-	mu      sync.Mutex // guards current, never held for long
+	mu      sync.Mutex // guards the rest, never held for long
 	current *qwenSession
+	used    Usage // by the connections before it
 }
 
 func (s *qwenSteadySession) session() *qwenSession {
@@ -137,6 +138,23 @@ func (s *qwenSteadySession) Close() error {
 	return s.session().Close()
 }
 
+// Usage adds up every connection of the session.
+func (s *qwenSteadySession) Usage() Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.used.plus(s.current)
+}
+
+func (u Usage) plus(session *qwenSession) Usage {
+	session.endMu.Lock()
+	defer session.endMu.Unlock()
+	u.Connections++
+	u.AudioInTokens += session.usage.Input.Audio
+	u.AudioOutTokens += session.usage.Output.Audio
+	u.TextOutTokens += session.usage.Output.Text
+	return u
+}
+
 // renew replaces a connection that ended for lack of speech and sends the
 // latest audio again. When that fails the client gets the error after which it
 // connects again by itself.
@@ -156,6 +174,7 @@ func (s *qwenSteadySession) renew(ctx context.Context) error {
 		return giveUp(err)
 	}
 	s.mu.Lock()
+	s.used = s.used.plus(s.current)
 	s.current = next
 	s.mu.Unlock()
 	if s.ctx.Err() != nil { // Close came first and saw only the old one.

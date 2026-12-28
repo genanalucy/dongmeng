@@ -49,3 +49,24 @@ journalctl -u translator-agent --since "1 day ago" -o cat \
 - `upstream_code` 只写错误码本身，不写千问的说明文字，也不发给 App。
 - 换新连接时，最后 4 秒的声音会再送一次，免得刚开口的那句丢了。新连接 8 秒内接不上，就照旧告诉 App，由 App 重连。
 - 每换一次，算千问的一次新连接（每分钟新开连接有上限）。
+
+## 千问实际用了多少
+
+每次翻译结束，日志多一行 `event=provider_usage`，数字是千问自己报的，可以直接和账单对：
+
+| 字段 | 意思 |
+| --- | --- |
+| `audio_seconds` | App 送来的声音，秒 |
+| `connections` | 用了几条千问连接，平时是 1 |
+| `audio_in_tokens` | 听进去的声音 |
+| `audio_out_tokens` | 念出来的译文 |
+| `text_out_tokens` | 译文的文字 |
+
+算最近一天，平均每分钟声音用多少（服务名按实际的改）：
+
+```sh
+journalctl -u translator-agent --since "1 day ago" -o cat | grep event=provider_usage \
+  | awk '{for (i=1; i<=NF; i++) {split($i, p, "="); v[p[1]] += p[2]}} END {m = v["audio_seconds"] / 60; if (m) printf "分钟 %.1f，每分钟：听 %.0f，念 %.0f，文字 %.0f\n", m, v["audio_in_tokens"]/m, v["audio_out_tokens"]/m, v["text_out_tokens"]/m}'
+```
+
+- 说到一半断开的句子，千问还没来得及报，不在里面，所以会比账单略少。

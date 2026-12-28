@@ -68,6 +68,11 @@ func (p *noisyProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case "session.finish":
 			_ = wsjson.Write(ctx, conn, map[string]any{"type": "response.audio_transcript.done", "item_id": "a", "response_id": "r", "transcript": "Hello"})
+			// Every report holds the total so far.
+			for used := 1; used <= 2; used++ {
+				_ = wsjson.Write(ctx, conn, map[string]any{"type": "response.done", "response": map[string]any{"id": "r", "status": "completed", "usage": map[string]any{
+					"input_tokens_details": map[string]int{"text_tokens": 20, "audio_tokens": 27 * used}, "output_tokens_details": map[string]int{"text_tokens": 2 * used, "audio_tokens": 7 * used}}}})
+			}
 			_ = wsjson.Write(ctx, conn, map[string]string{"type": "session.finished"})
 		}
 	}
@@ -126,6 +131,9 @@ func TestQwenGoesOnAfterAMinuteOfNoise(t *testing.T) {
 			}
 			if got := strings.Join(kinds, " "); got != "provider_renewed provider_renewed translation_final finished" {
 				t.Errorf("events: %s", got)
+			}
+			if used := session.(UsageReporter).Usage(); used != (Usage{Connections: 3, AudioInTokens: 54, AudioOutTokens: 14, TextOutTokens: 4}) {
+				t.Errorf("usage = %+v", used)
 			}
 			if dials := provider.dials.Load(); dials != 3 {
 				t.Errorf("%d connections, want 3", dials)

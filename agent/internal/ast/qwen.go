@@ -227,6 +227,19 @@ type qwenSession struct {
 	renewable bool // somebody opens a new connection when this one heard no speech
 	noSpeech  bool
 	finishing bool
+	usage     qwenUsage // guarded by endMu
+}
+
+// qwenUsage adds up over a connection: the latest report is the total. The
+// input's text tokens are Qwen's own prompt and are not charged.
+type qwenUsage struct {
+	Input struct {
+		Audio int64 `json:"audio_tokens"`
+	} `json:"input_tokens_details"`
+	Output struct {
+		Audio int64 `json:"audio_tokens"`
+		Text  int64 `json:"text_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 func (s *qwenSession) write(ctx context.Context, m any) error {
@@ -306,6 +319,7 @@ type qwenEvent struct {
 		ID     string                   `json:"id"`
 		Output []qwenCompletionWireItem `json:"output"`
 		Status string                   `json:"status"`
+		Usage  qwenUsage                `json:"usage"`
 	} `json:"response"`
 }
 
@@ -409,6 +423,11 @@ func (s *qwenSession) readLoop() {
 			s.resampler = pcm24To16{}
 			s.audioInProgress = false
 		case "response.done":
+			if e.Response.Usage != (qwenUsage{}) {
+				s.endMu.Lock()
+				s.usage = e.Response.Usage
+				s.endMu.Unlock()
+			}
 			if e.Response.Status != "completed" {
 				s.terminal(Event{Type: "error", Code: "QWEN_RESPONSE_FAILED", Message: "translation response did not complete"})
 				return

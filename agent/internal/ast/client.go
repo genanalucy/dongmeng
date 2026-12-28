@@ -52,6 +52,17 @@ type Session interface {
 	Close() error
 }
 
+// Usage is what a session cost at the provider, in the provider's own units.
+type Usage struct {
+	Connections                                  int
+	AudioInTokens, AudioOutTokens, TextOutTokens int64
+}
+
+// UsageReporter is a Session whose provider tells what it used.
+type UsageReporter interface {
+	Usage() Usage
+}
+
 // EventSink accepts events to be serialized to a browser by the server.
 type EventSink interface {
 	Emit(Event)

@@ -716,7 +716,15 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		emit(browserEvent{Type: "error", Code: code, Message: message, LogID: logID})
 		return
 	}
-	defer func() { _ = astSession.Close() }()
+	defer func() {
+		_ = astSession.Close()
+		if reporter, ok := astSession.(ast.UsageReporter); ok {
+			used := reporter.Usage()
+			s.logger.Info("agent event", "session", start.SessionID, "direction", direction, "event", "provider_usage",
+				"audio_seconds", meter.seconds(), "connections", used.Connections, "audio_in_tokens", used.AudioInTokens,
+				"audio_out_tokens", used.AudioOutTokens, "text_out_tokens", used.TextOutTokens)
+		}
+	}()
 	translated = true
 	logTiming("start_to_ready_ms", time.Since(startedAt).Milliseconds())
 
