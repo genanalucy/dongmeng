@@ -286,7 +286,7 @@ func TestAccountSelfDeletionStoreLifecycle(t *testing.T) {
 	}
 
 	// Successful deletion tombstones and anonymizes everything atomically.
-	deletedAt := now.Add(time.Second)
+	deletedAt := now.Add(time.Minute)
 	if err := db.DeleteAccount(ctx, deleteParams(victim, victimUsername, deletedAt)); err != nil {
 		t.Fatalf("delete account: %v", err)
 	}
