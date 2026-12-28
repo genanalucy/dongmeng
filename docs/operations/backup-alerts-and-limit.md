@@ -87,3 +87,7 @@ Agent 的环境变量 `TRANSLATION_MAX_ACTIVE`：最多几台设备同时翻译�
 journalctl -u translator-agent --since "1 day ago" -o short-iso \
   | grep 'event=start_received' | cut -c1-16 | sort | uniq -c | sort -rn | head
 ```
+
+## 每个人每秒能发多少请求
+
+`RATE_LIMIT_RPS`（默认 10）和 `RATE_LIMIT_BURST`（默认 20），超过回 429 `rate_limited`。登录过的按账户算，没登录的（登录、注册、语言列表等）按公网地址算。以前全部按地址算，同一个 Wi-Fi 下几个人同时打开 App 就会有人被拒。

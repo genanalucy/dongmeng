@@ -193,10 +193,15 @@ type visitor struct {
 	lastSeen time.Time
 }
 
-// Limiter is a bounded, per-instance token bucket keyed by the direct peer IP.
-// It deliberately ignores forwarding headers unless a future trusted-proxy
-// configuration explicitly enables them.
+// Limiter is a bounded, per-instance token bucket. Signed-in requests are
+// counted per account, all others per client address: a class or a meeting
+// shares one public address, and one person opening the app sends about ten
+// requests.
 type Limiter struct {
+	// Account returns who a request belongs to, or "" when it does not carry a
+	// valid access token. Nil counts everything by address.
+	Account func(*http.Request) string
+
 	mu        sync.Mutex
 	visitors  map[string]*visitor
 	rate      float64
@@ -222,13 +227,22 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !l.allow(limiterKey(r)) {
+		if !l.allow(l.key(r)) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, r, http.StatusTooManyRequests, "rate_limited")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (l *Limiter) key(r *http.Request) string {
+	if l.Account != nil {
+		if account := l.Account(r); account != "" {
+			return "account:" + account
+		}
+	}
+	return limiterKey(r)
 }
 
 // limiterKey buckets by the real client. Behind the local reverse proxy every

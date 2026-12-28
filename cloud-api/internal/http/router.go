@@ -70,7 +70,21 @@ func NewRouter(options RouterOptions) http.Handler {
 	router.Use(AccessLog(logger))
 	router.Use(Recoverer(logger))
 	router.Use(CORS(options.Config.AllowedOrigins))
-	router.Use(NewLimiter(options.Config.RateLimitRPS, options.Config.RateLimitBurst).Middleware)
+	limiter := NewLimiter(options.Config.RateLimitRPS, options.Config.RateLimitBurst)
+	// Only the signature and the lifetime are checked here, without the
+	// database; api.require still decides who may do what.
+	limiter.Account = func(r *http.Request) string {
+		raw, ok := bearer(r.Header.Values("Authorization"))
+		if !ok {
+			return ""
+		}
+		claims, err := options.Tokens.ParseAccessAt(raw, now())
+		if err != nil {
+			return ""
+		}
+		return claims.Subject
+	}
+	router.Use(limiter.Middleware)
 	router.Use(noStore)
 	router.NotFound(func(w http.ResponseWriter, r *http.Request) { writeError(w, r, 404, "not_found") })
 	router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) { writeError(w, r, 405, "method_not_allowed") })
