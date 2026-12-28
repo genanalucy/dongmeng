@@ -78,7 +78,7 @@ backup() {
 }
 
 check() {
-  local file version users restored_version restored_users stale started
+  local file version users restored_version restored_users stale started name error
   file="$(newest)"
   [[ -n "$file" ]] || fail 'there is no backup to check'
   (cd "$dir" && sha256sum --quiet -c "$(basename "$file").sha256") || fail "$(basename "$file") is damaged"
@@ -91,13 +91,18 @@ check() {
   sql -d postgres -c "SELECT datname FROM pg_database WHERE starts_with(datname, '$scratch_prefix')" | while IFS= read -r stale; do
     if [[ "$stale" =~ ^${scratch_prefix}([0-9]+)$ ]] && (($(now) - BASH_REMATCH[1] > 3 * 3600)); then sql -d postgres -c "DROP DATABASE IF EXISTS $stale"; fi
   done
-  scratch="$scratch_prefix$(now)"
-  while [[ "$(sql -d postgres -c "SELECT count(*) FROM pg_database WHERE datname = '$scratch'")" != 0 ]]; do
+  # finish() drops $scratch, so it is only set once the database is ours: another
+  # check may have taken the same name in the same second.
+  for _ in {1..10}; do
+    name="$scratch_prefix$(now)"
+    if error="$(sql -d postgres -c "CREATE DATABASE $name TEMPLATE template0" 2>&1)"; then
+      scratch="$name"
+      break
+    fi
     sleep 1
-    scratch="$scratch_prefix$(now)"
   done
+  [[ -n "$scratch" ]] || fail "cannot create a database to restore into: $error"
   started="$(now)"
-  sql -d postgres -c "CREATE DATABASE $scratch TEMPLATE template0"
   pg_restore -w --exit-on-error --no-owner --no-privileges -d "$scratch" "$file"
   restored_version="$(sql -d "$scratch" -c 'SELECT max(version) FROM schema_migrations')"
   restored_users="$(sql -d "$scratch" -c 'SELECT count(*) FROM users')"

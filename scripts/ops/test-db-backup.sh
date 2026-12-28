@@ -29,6 +29,16 @@ run check || { cat "$work/out"; bad 'check'; }
 q -d postgres -c "DROP DATABASE $running"
 grep -q '500 accounts, migration 000026' "$work/out" || bad 'the check did not compare the content'
 
+# Checks of several databases on one server may start in the same second.
+together=()
+for n in 1 2 3 4; do
+  cp -r "$BACKUP_DIR" "$work/twin$n"
+  BACKUP_DIR="$work/twin$n" bash "$here/db-backup.sh" check >"$work/twin$n.out" 2>&1 &
+  together+=("$!")
+done
+for n in 1 2 3 4; do wait "${together[n - 1]}" || { cat "$work/twin$n.out"; bad "check $n of 4 at the same time"; }; done
+[[ -z "$(all_scratches)" ]] || bad "scratch databases: $(all_scratches)"
+
 # Old backups go, but never the last three.
 for day in 01 02 03 04; do
   cp "$(find "$BACKUP_DIR" -name 'livetrans-2*.dump' | head -n 1)" "$BACKUP_DIR/livetrans-202001${day}T000000Z.dump"
