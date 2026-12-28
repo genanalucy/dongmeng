@@ -759,6 +759,12 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		}
 	}()
 	sink.activate()
+	// The provider may have reported by itself why it cannot go on.
+	upstreamReported := func() bool {
+		upstreamMu.Lock()
+		defer upstreamMu.Unlock()
+		return upstreamTerminal
+	}
 	queue := make(chan []byte, QueueCapacity)
 	workerDone := make(chan struct{})
 	var windingUp atomic.Bool
@@ -812,7 +818,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			serverFinished.Store(true)
 			s.logError(start.SessionID, direction, "wind_up", "", "")
-			if err := astSession.Finish(ctx); err != nil && ctx.Err() == nil {
+			if err := astSession.Finish(ctx); err != nil && ctx.Err() == nil && !upstreamReported() {
 				terminate(start.SessionID, direction, "finish_failed", restartingCode, restartingMessage)
 			}
 			return
@@ -860,6 +866,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	for ctx.Err() == nil {
 		messageType, payload, err := conn.Read(ctx)
 		if err != nil {
+			// Nobody is left to hear it: stop sending what still waits, and
+			// give up a provider connection that is just being opened.
+			cancel()
 			return
 		}
 		lastHeard.Store(time.Now().UnixNano())
@@ -921,7 +930,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			if err := astSession.Finish(ctx); err != nil {
 				s.logError(start.SessionID, direction, "finish_failed", "VOLCENGINE_SESSION_FAILED", "")
-				emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
+				if !upstreamReported() {
+					emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
+				}
 				return
 			}
 			s.logError(start.SessionID, direction, "finish_sent", "", "")

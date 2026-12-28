@@ -46,7 +46,7 @@ send() {
 }
 
 # languages URL: the version of the language list that a service uses.
-languages() { curl --silent --fail --max-time 5 "$1" | grep -oE '"(languages_)?version": *"[0-9a-f]+"' | grep -oE '[0-9a-f]{12}'; }
+languages() { curl --silent --fail --max-time 5 "$1" | grep -oE '"(languages_)?version": *"[0-9a-f]{12}"' | grep -oE '[0-9a-f]{12}'; }
 
 reachable() { curl --silent --fail --max-time 5 --output /dev/null "$1"; }
 

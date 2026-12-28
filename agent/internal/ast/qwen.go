@@ -319,7 +319,7 @@ type qwenEvent struct {
 		ID     string                   `json:"id"`
 		Output []qwenCompletionWireItem `json:"output"`
 		Status string                   `json:"status"`
-		Usage  qwenUsage                `json:"usage"`
+		Usage  json.RawMessage          `json:"usage"`
 	} `json:"response"`
 }
 
@@ -423,9 +423,11 @@ func (s *qwenSession) readLoop() {
 			s.resampler = pcm24To16{}
 			s.audioInProgress = false
 		case "response.done":
-			if e.Response.Usage != (qwenUsage{}) {
+			// It is only for the log: an unusual one must not end the translation.
+			var used qwenUsage
+			if json.Unmarshal(e.Response.Usage, &used) == nil && used != (qwenUsage{}) {
 				s.endMu.Lock()
-				s.usage = e.Response.Usage
+				s.usage = used
 				s.endMu.Unlock()
 			}
 			if e.Response.Status != "completed" {
