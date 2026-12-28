@@ -62,7 +62,11 @@ const qwenConnectionLimit = time.Hour
 var (
 	qwenPingEvery = 15 * time.Second
 	qwenPingWait  = 20 * time.Second
+	// A dial that fails sooner than this is made once more.
+	qwenRedialWithin = 3 * time.Second
 )
+
+const qwenRedialPause = 200 * time.Millisecond
 
 func NewQwenClient(cfg config.Config) Client {
 	return qwenClient{apiKey: cfg.DashScopeAPIKey, host: cfg.QwenAPIHost}
@@ -76,7 +80,20 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	query.Set("model", qwenModel)
 	endpoint.RawQuery = query.Encode()
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, response, err := websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
+	}
+	dialedAt := time.Now()
+	conn, response, err := dial()
+	if err != nil && response == nil && time.Since(dialedAt) < qwenRedialWithin {
+		// The network lost it before the provider answered. No audio was sent,
+		// and face to face every sentence opens a connection of its own.
+		select {
+		case <-time.After(qwenRedialPause):
+			conn, response, err = dial()
+		case <-dialCtx.Done():
+		}
+	}
 	cancel()
 	if err != nil {
 		if response != nil && response.StatusCode == http.StatusTooManyRequests {
