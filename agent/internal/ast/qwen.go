@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -34,12 +35,16 @@ func qwenThrottled(code string) bool {
 func qwenSetupError(err error) QwenError {
 	var closed websocket.CloseError
 	if errors.As(err, &closed) && strings.Contains(strings.ToLower(closed.Reason), "rate limit") {
-		return QwenError{QwenRateLimited}
+		return QwenError{Code: QwenRateLimited}
 	}
-	return QwenError{"QWEN_SESSION_UPDATE_FAILED"}
+	return QwenError{Code: "QWEN_SESSION_UPDATE_FAILED"}
 }
 
-type QwenError struct{ Code string }
+type QwenError struct {
+	Code string
+	// Upstream is Qwen's own code, for the log only. It may be empty.
+	Upstream string
+}
 
 func (e QwenError) Error() string { return e.Code }
 
@@ -73,13 +78,28 @@ func NewQwenClient(cfg config.Config) Client {
 }
 func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventSink) (Session, error) {
 	if c.apiKey == "" || c.host == "" {
-		return nil, QwenError{"QWEN_CONFIGURATION_MISSING"}
+		return nil, QwenError{Code: "QWEN_CONFIGURATION_MISSING"}
 	}
+	steadyCtx, stop := context.WithCancel(ctx)
+	steady := &qwenSteadySession{client: c, request: request, sink: sink, ctx: steadyCtx, cancel: stop, until: time.Now().Add(qwenConnectionLimit)}
+	session, err := c.open(steadyCtx, request, sink, 25*time.Second, qwenConnectionLimit)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	steady.current = session
+	return steady, nil
+}
+
+// open makes one connection, ready for audio, that lives for limit at most.
+func (c qwenClient) open(ctx context.Context, request StartRequest, sink EventSink, within, limit time.Duration) (*qwenSession, error) {
+	opening, opened := context.WithTimeout(ctx, within)
+	defer opened()
 	endpoint := url.URL{Scheme: "wss", Host: c.host, Path: "/api-ws/v1/realtime"}
 	query := endpoint.Query()
 	query.Set("model", qwenModel)
 	endpoint.RawQuery = query.Encode()
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(opening, 10*time.Second)
 	dial := func() (*websocket.Conn, *http.Response, error) {
 		return websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
 	}
@@ -97,14 +117,14 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	cancel()
 	if err != nil {
 		if response != nil && response.StatusCode == http.StatusTooManyRequests {
-			return nil, QwenError{QwenRateLimited}
+			return nil, QwenError{Code: QwenRateLimited}
 		}
-		return nil, QwenError{"QWEN_CONNECT_FAILED"}
+		return nil, QwenError{Code: "QWEN_CONNECT_FAILED"}
 	}
 	conn.SetReadLimit(2 << 20)
 	sessionCtx, stop := context.WithCancel(ctx)
-	s := &qwenSession{conn: conn, sink: sink, ctx: sessionCtx, cancel: stop, done: make(chan struct{}), source: make(map[string]string), translation: make(map[string]string)}
-	readyCtx, readyCancel := context.WithTimeout(sessionCtx, 15*time.Second)
+	s := &qwenSession{conn: conn, sink: sink, ctx: sessionCtx, cancel: stop, done: make(chan struct{}), renewable: true, source: make(map[string]string), translation: make(map[string]string)}
+	readyCtx, readyCancel := context.WithTimeout(opening, 15*time.Second)
 	defer readyCancel()
 	update := map[string]any{"type": "session.update", "session": map[string]any{
 		"output_modalities":  []string{"text", "audio"},
@@ -124,19 +144,21 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 		}
 		if event.Code != "" || event.Type == "error" {
 			s.Close()
-			if qwenThrottled(event.Code) {
-				return nil, QwenError{QwenRateLimited}
+			failure := event.failure()
+			if qwenThrottled(failure.Code) {
+				return nil, QwenError{Code: QwenRateLimited, Upstream: upstreamCode(failure.Code)}
 			}
-			return nil, QwenError{"QWEN_SESSION_REJECTED"}
+			return nil, QwenError{Code: "QWEN_SESSION_REJECTED", Upstream: upstreamCode(failure.Code)}
 		}
 		if event.Type == "session.updated" {
 			if !validQwenSession(event.Session) {
 				s.Close()
-				return nil, QwenError{"QWEN_SESSION_FORMAT_MISMATCH"}
+				return nil, QwenError{Code: "QWEN_SESSION_FORMAT_MISMATCH"}
 			}
 			break
 		}
 	}
+	s.readyAt = time.Now()
 	go s.readLoop()
 	go s.watch()
 	go func() {
@@ -153,7 +175,7 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	select {
 	case <-s.done:
 	default:
-		s.lifetimeTimer = time.AfterFunc(qwenConnectionLimit, func() {
+		s.lifetimeTimer = time.AfterFunc(limit, func() {
 			s.terminal(Event{Type: "error", Code: "QWEN_SESSION_LIMIT", Message: "translation session reached its time limit"})
 		})
 	}
@@ -199,6 +221,12 @@ type qwenSession struct {
 	translation     map[string]string
 	resampler       pcm24To16
 	audioInProgress bool
+	readyAt         time.Time
+
+	endMu     sync.Mutex
+	renewable bool // somebody opens a new connection when this one heard no speech
+	noSpeech  bool
+	finishing bool
 }
 
 func (s *qwenSession) write(ctx context.Context, m any) error {
@@ -210,11 +238,18 @@ func (s *qwenSession) write(ctx context.Context, m any) error {
 }
 func (s *qwenSession) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
-		return QwenError{"QWEN_INVALID_PCM"}
+		return QwenError{Code: "QWEN_INVALID_PCM"}
 	}
 	return s.write(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)})
 }
 func (s *qwenSession) Finish(ctx context.Context) error {
+	s.endMu.Lock()
+	gone := s.noSpeech
+	s.finishing = !gone
+	s.endMu.Unlock()
+	if gone {
+		return errQwenNoSpeech
+	}
 	s.finishOnce.Do(func() {
 		s.finishErr = s.write(ctx, map[string]string{"type": "session.finish"})
 		if s.finishErr != nil {
@@ -256,6 +291,8 @@ func (s *qwenSession) terminal(e Event) {
 
 type qwenEvent struct {
 	Code           string                 `json:"code"`
+	Message        json.RawMessage        `json:"message"`
+	Error          json.RawMessage        `json:"error"`
 	Type           string                 `json:"type"`
 	ItemID         string                 `json:"item_id"`
 	ResponseID     string                 `json:"response_id"`
@@ -297,6 +334,11 @@ func (s *qwenSession) watch() {
 		if err == nil {
 			continue
 		}
+		// A hang-up fails the ping too, and readLoop knows the reason for it.
+		select {
+		case <-s.done:
+		case <-time.After(qwenEndWait):
+		}
 		if answered && s.ctx.Err() == nil {
 			s.terminal(Event{Type: "error", Code: "QWEN_CONNECTION_CLOSED", Message: "translation connection closed before completion"})
 		}
@@ -309,14 +351,21 @@ func (s *qwenSession) readLoop() {
 	var completions qwenCompletionCollector
 	for {
 		var e qwenEvent
-		if wsjson.Read(s.ctx, s.conn, &e) != nil {
+		if err := wsjson.Read(s.ctx, s.conn, &e); err != nil {
+			if qwenClosedForNoSpeech(err) && s.quitWithoutSpeech() {
+				return
+			}
 			if s.ctx.Err() == nil {
 				s.terminal(Event{Type: "error", Code: "QWEN_CONNECTION_CLOSED", Message: "translation connection closed before completion"})
 			}
 			return
 		}
-		if e.Code != "" {
-			s.terminal(Event{Type: "error", Code: "QWEN_UPSTREAM_ERROR", Message: "Qwen translation service error"})
+		if e.Code != "" || e.Type == "error" || e.Type == "conversation.item.input_audio_transcription.failed" {
+			failure := e.failure()
+			if qwenHeardNoSpeech(failure.Message) && s.quitWithoutSpeech() {
+				return
+			}
+			s.terminal(Event{Type: "error", Code: "QWEN_UPSTREAM_ERROR", Message: "Qwen translation service error", UpstreamCode: upstreamCode(failure.Code)})
 			return
 		}
 		switch e.Type {
@@ -371,9 +420,6 @@ func (s *qwenSession) readLoop() {
 				return
 			}
 			s.terminal(Event{Type: "finished"})
-			return
-		case "error", "conversation.item.input_audio_transcription.failed":
-			s.terminal(Event{Type: "error", Code: "QWEN_UPSTREAM_ERROR", Message: "Qwen translation service error"})
 			return
 		}
 		for _, completed := range completions.consume(e) {

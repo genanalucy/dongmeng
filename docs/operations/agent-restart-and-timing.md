@@ -37,3 +37,15 @@ journalctl -u translator-agent --since "1 day ago" -o cat \
   | grep -o 'heard_to_voice_ms=-\?[0-9]*' | cut -d= -f2 | sort -n \
   | awk '{v[NR]=$1} END {if (NR) print "句数", NR, "中位数", v[int((NR+1)/2)], "最慢5%", v[int(NR*0.95+0.5)]}'
 ```
+
+## 千问断开时看什么
+
+| 日志 `event` | 意思 | 要不要管 |
+| --- | --- | --- |
+| `ast_provider_renewed` | 连着约 60 秒的声音里没听出一句话（吵、放音乐），千问断开了，翻译服务自己换了一条新连接，App 不知道 | 不用。很多的话，说明有人在很吵的地方开着翻译 |
+| `provider_refused` | 开始翻译时千问拒绝了，`upstream_code` 是千问给的错误码 | 要。例如 `AccessDenied.Unpurchased` 是模型没开通 |
+| `ast_error` 带 `upstream_code` | 翻译中途千问报错 | 偶尔一次不用，App 会自己接回来；一直有就查这个码 |
+
+- `upstream_code` 只写错误码本身，不写千问的说明文字，也不发给 App。
+- 换新连接时，最后 4 秒的声音会再送一次，免得刚开口的那句丢了。新连接 8 秒内接不上，就照旧告诉 App，由 App 重连。
+- 每换一次，算千问的一次新连接（每分钟新开连接有上限）。

@@ -644,6 +644,10 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		case "tts_start", "tts_end":
 			// Volcengine sentence boundaries have no client-visible semantics.
 			return
+		case "provider_renewed":
+			// Qwen heard only noise for a minute and got a new connection.
+			// It is in the log; the client has nothing to do.
+			return
 		case "tts_audio":
 			if len(event.Binary) == 0 || len(event.Binary)%2 != 0 {
 				endUpstream()
@@ -693,6 +697,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		var qwenError ast.QwenError
 		if errors.As(err, &qwenError) {
 			code = qwenError.Code
+			if qwenError.Upstream != "" {
+				s.logger.Info("agent event", "session", start.SessionID, "direction", direction, "event", "provider_refused", "error_code", code, "upstream_code", qwenError.Upstream)
+			}
 		} else if errors.Is(err, ast.ErrCodecUnavailable) {
 			code = "AST_CODEC_UNAVAILABLE"
 		} else if errors.Is(err, ast.ErrProviderUnavailable) {
@@ -1057,6 +1064,9 @@ func (s *Server) logASTEvent(session, direction string, event ast.Event) {
 	}
 	if event.Type == "error" && event.UpstreamStatus != 0 {
 		attrs = append(attrs, "upstream_status", event.UpstreamStatus)
+	}
+	if event.UpstreamCode != "" {
+		attrs = append(attrs, "upstream_code", event.UpstreamCode)
 	}
 	// Audio chunks and partial transcripts arrive many times a second per
 	// session; logging them at Info dominated log volume and cost. Errors and

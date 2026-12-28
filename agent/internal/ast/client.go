@@ -74,6 +74,8 @@ type Event struct {
 	// the provider names it. It stays inside the agent.
 	ReplyID        string `json:"-"`
 	UpstreamStatus int32  `json:"-"`
+	// UpstreamCode is the provider's own error code, for the log only.
+	UpstreamCode   string `json:"-"`
 	CompletionID   string `json:"completionId,omitempty"`
 	SourceText     string `json:"sourceText,omitempty"`
 	TranslatedText string `json:"translatedText,omitempty"`
