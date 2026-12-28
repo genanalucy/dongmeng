@@ -193,10 +193,17 @@ type visitor struct {
 	lastSeen time.Time
 }
 
+// accountPatience is how long a signed-in request may wait for its turn. A new
+// phone pulls its history page by page, up to 100 pages in a row; on a fast
+// network that is more than the rate, and a refusal would leave it with half
+// of the history until the app syncs again.
+const accountPatience = time.Second
+
 // Limiter is a bounded, per-instance token bucket. Signed-in requests are
 // counted per account, all others per client address: a class or a meeting
 // shares one public address, and one person opening the app sends about ten
-// requests.
+// requests. A signed-in request beyond the rate waits up to accountPatience
+// before it is refused; one without an account is refused at once.
 type Limiter struct {
 	// Account returns who a request belongs to, or "" when it does not carry a
 	// valid access token. Nil counts everything by address.
@@ -227,22 +234,34 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !l.allow(l.key(r)) {
+		key, patience := l.key(r)
+		wait, ok := l.take(key, patience)
+		if !ok {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, r, http.StatusTooManyRequests, "rate_limited")
 			return
+		}
+		if wait > 0 {
+			turn := time.NewTimer(wait)
+			defer turn.Stop()
+			select {
+			case <-turn.C:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (l *Limiter) key(r *http.Request) string {
+// key says whom a request counts for and how long it may wait for its turn.
+func (l *Limiter) key(r *http.Request) (string, time.Duration) {
 	if l.Account != nil {
 		if account := l.Account(r); account != "" {
-			return "account:" + account
+			return "account:" + account, accountPatience
 		}
 	}
-	return limiterKey(r)
+	return limiterKey(r), 0
 }
 
 // limiterKey buckets by the real client. Behind the local reverse proxy every
@@ -265,6 +284,13 @@ func clientIP(remoteAddress string) string {
 }
 
 func (l *Limiter) allow(key string) bool {
+	_, ok := l.take(key, 0)
+	return ok
+}
+
+// take books one request of key and says how long it has to wait for its turn.
+// It books nothing when that would be longer than patience.
+func (l *Limiter) take(key string, patience time.Duration) (time.Duration, bool) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -272,19 +298,25 @@ func (l *Limiter) allow(key string) bool {
 	current, ok := l.visitors[key]
 	if !ok {
 		if !l.makeRoom(now) {
-			return false
+			return 0, false
 		}
 		l.visitors[key] = &visitor{tokens: l.burst - 1, lastSeen: now}
-		return true
+		return 0, true
 	}
 	elapsed := now.Sub(current.lastSeen).Seconds()
 	current.tokens = min(l.burst, current.tokens+elapsed*l.rate)
 	current.lastSeen = now
 	if current.tokens < 1 {
-		return false
+		// Compared as seconds: at a very low rate a Duration would overflow.
+		short := (1 - current.tokens) / l.rate
+		if short > patience.Seconds() {
+			return 0, false
+		}
+		current.tokens--
+		return time.Duration(short * float64(time.Second)), true
 	}
 	current.tokens--
-	return true
+	return 0, true
 }
 
 func (l *Limiter) makeRoom(now time.Time) bool {
