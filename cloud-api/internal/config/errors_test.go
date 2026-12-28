@@ -11,7 +11,7 @@ func TestLoadErrorsNameTheSettingButNotItsValue(t *testing.T) {
 	const value = "s3cret-put-in-the-wrong-place"
 	for _, name := range []string{
 		"DATABASE_TIMEOUT", "HISTORY_ENABLED", "RATE_LIMIT_RPS", "RATE_LIMIT_BURST", "RECORDINGS_MAX_BYTES",
-		"HISTORY_ROOT_KEY", "CORS_ALLOWED_ORIGINS", "DATABASE_URL", "QUOTA_MONTHLY_MINUTES", "APP_STORE_PRODUCTS",
+		"HISTORY_ROOT_KEY", "CORS_ALLOWED_ORIGINS", "DATABASE_URL", "PLAN_CREDITS", "QUOTA_MONTHLY_MINUTES", "APP_STORE_PRODUCTS",
 		"CAPTCHA_SECRET", "CLOUD_API_ADDR",
 	} {
 		t.Run(name, func(t *testing.T) {

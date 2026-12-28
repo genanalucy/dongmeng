@@ -58,6 +58,9 @@ func (s *quotaTestStore) ActiveEntitlement(context.Context, uuid.UUID, time.Time
 	return s.entitled, nil
 }
 
+// threeHours is fixed so that changing the default plans changes no test here.
+var threeHours = domain.QuotaLimits{"pro": 3 * 3600}
+
 func newQuotaRouter(store *quotaTestStore, limits domain.QuotaLimits) http.Handler {
 	cfg := config.Config{Environment: "test", DatabaseTimeout: time.Second, RateLimitRPS: 1000, RateLimitBurst: 1000, AgentServiceToken: testAgentServiceToken, QuotaLimits: limits}
 	return NewRouter(RouterOptions{Config: cfg, Store: store, Tokens: agentTestTokenIssuer(), Now: func() time.Time { return agentTestNow }})
@@ -74,7 +77,7 @@ func TestAccountQuotaReportsTheCurrentMonth(t *testing.T) {
 	user := uuid.New()
 	token := adminAccessToken(t, agentTestTokenIssuer(), user, domain.RoleUser, agentTestNow)
 	store := proStore(8640)
-	response := accountRequest(newQuotaRouter(store, domain.DefaultQuotaLimits()), http.MethodGet, "/api/v1/account/quota", token, "")
+	response := accountRequest(newQuotaRouter(store, threeHours), http.MethodGet, "/api/v1/account/quota", token, "")
 	if response.Code != http.StatusOK || store.user != user || !store.since.Equal(store.plan.StartsAt) || !store.until.Equal(store.plan.ExpiresAt) {
 		t.Fatalf("response = %d %s, window %s to %s", response.Code, response.Body, store.since, store.until)
 	}
@@ -90,7 +93,7 @@ func TestAccountQuotaReportsTheCurrentMonth(t *testing.T) {
 	}
 	store = proStore(0)
 	store.planErr = domain.ErrNoEntitlement
-	response = accountRequest(newQuotaRouter(store, domain.DefaultQuotaLimits()), http.MethodGet, "/api/v1/account/quota", token, "")
+	response = accountRequest(newQuotaRouter(store, threeHours), http.MethodGet, "/api/v1/account/quota", token, "")
 	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "no_entitlement") {
 		t.Errorf("no plan = %d %s", response.Code, response.Body)
 	}
@@ -105,7 +108,7 @@ func TestNewSessionIsRefusedOnceTheAllowanceIsUsedUp(t *testing.T) {
 	body := `{"install_id":"install-test"}`
 	store := proStore(10800)
 	store.entitled = domain.Entitlement{ID: uuid.New(), UserID: user, Kind: "subscription", StartsAt: store.plan.StartsAt, ExpiresAt: store.plan.ExpiresAt}
-	response := accountRequest(newQuotaRouter(store, domain.DefaultQuotaLimits()), http.MethodPost, "/api/v1/translation-sessions", token, body)
+	response := accountRequest(newQuotaRouter(store, threeHours), http.MethodPost, "/api/v1/translation-sessions", token, body)
 	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "quota_exhausted") {
 		t.Fatalf("response = %d %s", response.Code, response.Body)
 	}
@@ -139,7 +142,7 @@ func TestAgentReportIsRecordedAndEndsARunningTranslation(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store := proStore(tt.used)
-			response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, connection.String(), "37")
+			response := agentReport(newQuotaRouter(store, threeHours), token, connection.String(), "37")
 			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), tt.want) {
 				t.Fatalf("response = %d %s, want %s", response.Code, response.Body, tt.want)
 			}
@@ -166,13 +169,13 @@ func TestMeteringProblemsNeverStopATranslation(t *testing.T) {
 	token := agentTestToken(t, agentTestTokenIssuer())
 	for _, headers := range [][2]string{{"", ""}, {"not-a-uuid", "5"}, {uuid.NewString(), "-5"}, {uuid.NewString(), "99999999"}, {uuid.NewString(), "x"}} {
 		store := proStore(0)
-		if response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, headers[0], headers[1]); !strings.Contains(response.Body.String(), `"active":true`) || len(store.recorded) != 0 {
+		if response := agentReport(newQuotaRouter(store, threeHours), token, headers[0], headers[1]); !strings.Contains(response.Body.String(), `"active":true`) || len(store.recorded) != 0 {
 			t.Errorf("headers %v: %s, recorded %v", headers, response.Body, store.recorded)
 		}
 	}
 	store := proStore(0)
 	store.recordErr, store.planErr = errors.New("database down"), errors.New("database down")
-	if response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, uuid.NewString(), "5"); !strings.Contains(response.Body.String(), `"active":true`) {
+	if response := agentReport(newQuotaRouter(store, threeHours), token, uuid.NewString(), "5"); !strings.Contains(response.Body.String(), `"active":true`) {
 		t.Errorf("store failure: %s", response.Body)
 	}
 }
@@ -186,7 +189,7 @@ func TestAllowanceIsCheckedOnlyWhenSomethingWasUsed(t *testing.T) {
 		{"", `"reason":"quota_exhausted"`},
 	} {
 		store := proStore(10860)
-		response := agentReport(newQuotaRouter(store, domain.DefaultQuotaLimits()), token, tt.connection, "")
+		response := agentReport(newQuotaRouter(store, threeHours), token, tt.connection, "")
 		if !strings.Contains(response.Body.String(), tt.want) || len(store.recorded) != 0 {
 			t.Errorf("connection %q: %s, recorded %v", tt.connection, response.Body, store.recorded)
 		}

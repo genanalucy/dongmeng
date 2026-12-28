@@ -100,6 +100,7 @@ func NewRouter(options RouterOptions) http.Handler {
 	router.Get("/api/v1/ready", ready)
 	router.Get("/api/v1/config", publicConfig)
 	router.Get("/api/v1/languages", publicLanguages(options.Config.SpeechLanguages))
+	router.Get("/api/v1/plans", publicPlans(options.Config.Plans))
 	router.Get("/api/v1/app-update", appUpdate(options.Config.AppUpdate))
 	verification := options.Verification
 	if verification == nil {

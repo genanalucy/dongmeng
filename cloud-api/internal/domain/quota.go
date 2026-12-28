@@ -25,12 +25,6 @@ const QuotaGraceSeconds = 60
 // that is missing or 0 has no limit. Empty limits turn allowances off.
 type QuotaLimits map[string]int64
 
-// DefaultQuotaLimits is the monthly speech allowance of each plan, in seconds.
-// QUOTA_MONTHLY_MINUTES overrides single plans.
-func DefaultQuotaLimits() QuotaLimits {
-	return QuotaLimits{QuotaPlanTrial: 30 * 60, QuotaPlanPackage: 3 * 3600, QuotaPlanPro: 3 * 3600, QuotaPlanMax: 8 * 3600}
-}
-
 // QuotaEntitlement is the active entitlement an allowance is read from.
 // StartsAt is the current billing period of a renewing subscription.
 type QuotaEntitlement struct {

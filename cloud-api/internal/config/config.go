@@ -89,9 +89,11 @@ type Config struct {
 	RecordingsMaxBytes     int64
 	RecordingsUserMaxBytes int64
 	AppUpdate              AppUpdate
-	// QuotaLimits holds the monthly speech allowance per plan. It stays empty,
-	// and allowances off, until QUOTA_ENABLED is true. QUOTA_MONTHLY_MINUTES
-	// ("pro=180,max=480") overrides single plans; 0 means no limit.
+	// Plans says what a Credit is worth and what each plan includes. Set by
+	// PLAN_CREDITS ("seconds=60,pro=300,max=600"); 0 means no limit.
+	Plans domain.PlanCredits
+	// QuotaLimits is Plans in seconds. It stays empty, and allowances off,
+	// until QUOTA_ENABLED is true.
 	QuotaLimits domain.QuotaLimits
 	// AppleSignInAudiences lists the iOS bundle identifiers accepted as the
 	// audience of Sign in with Apple identity tokens (APPLE_SIGN_IN_AUDIENCES,
@@ -257,12 +259,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	quotaLimits, err := quotaLimitsEnv(os.Getenv("QUOTA_MONTHLY_MINUTES"))
-	if err != nil {
+	if strings.TrimSpace(os.Getenv("QUOTA_MONTHLY_MINUTES")) != "" {
+		return Config{}, errors.New("QUOTA_MONTHLY_MINUTES is gone; set the plans in PLAN_CREDITS")
+	}
+	if cfg.Plans, err = planCreditsEnv(os.Getenv("PLAN_CREDITS")); err != nil {
 		return Config{}, err
 	}
 	if quotaEnabled {
-		cfg.QuotaLimits = quotaLimits
+		cfg.QuotaLimits = cfg.Plans.QuotaLimits()
 	}
 	if cfg.AppUpdate.VersionCode, err = intEnv("APP_UPDATE_VERSION_CODE", 0); err != nil {
 		return Config{}, err
@@ -491,20 +495,25 @@ func appStoreProductsEnv(value string) (map[string]string, error) {
 	return products, nil
 }
 
-// quotaLimitsEnv applies "plan=minutes,plan=minutes" on top of the default
-// monthly allowances. Any malformed entry stops startup.
-func quotaLimitsEnv(value string) (domain.QuotaLimits, error) {
-	limits := domain.DefaultQuotaLimits()
+// planCreditsEnv applies "seconds=60,plan=credits" on top of the default
+// plans. Any malformed entry stops startup.
+func planCreditsEnv(value string) (domain.PlanCredits, error) {
+	plans := domain.DefaultPlanCredits()
 	for _, item := range splitCSV(value) {
-		plan, text, _ := strings.Cut(item, "=")
-		plan = strings.TrimSpace(plan)
-		minutes, err := strconv.Atoi(strings.TrimSpace(text))
-		if _, known := limits[plan]; !known || err != nil || minutes < 0 || minutes > 1_000_000 {
-			return nil, errors.New("QUOTA_MONTHLY_MINUTES entries must be trial, package, pro or max =minutes")
+		name, text, _ := strings.Cut(item, "=")
+		name = strings.TrimSpace(name)
+		number, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+		_, known := plans.Monthly[name]
+		switch {
+		case err == nil && name == "seconds" && number >= 1 && number <= 3600:
+			plans.SecondsPerCredit = number
+		case err == nil && known && number >= 0 && number <= 1_000_000:
+			plans.Monthly[name] = number
+		default:
+			return domain.PlanCredits{}, errors.New("PLAN_CREDITS entries must be seconds=1 to 3600, or free, trial, package, pro or max =credits")
 		}
-		limits[plan] = int64(minutes) * 60
 	}
-	return limits, nil
+	return plans, nil
 }
 
 func splitCSV(value string) []string {

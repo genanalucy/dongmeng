@@ -88,6 +88,7 @@ Sign-in, Sign in with Apple, registration and refresh read optional device heade
 | GET | `/readyz`, `/api/v1/ready` | | PostgreSQL readiness |
 | GET | `/api/v1/config` | | non-secret service metadata |
 | GET | `/api/v1/languages` | | `200 {"version": "<12-hex>", "languages": [{"code": "zh"}, ...]}`, `Cache-Control: no-store`. Lists only the speech-to-speech languages the Agent accepts in `start`; both services read the same `LIVETRANS_SPEECH_LANGUAGES` setting (comma-separated lowercase codes, default `zh,en,fr,vi`, unknown / text-only / duplicate codes fail startup). `version` is a fingerprint of the ordered list that changes whenever the list changes. Clients should grey out any language not listed |
+| GET | `/api/v1/plans` | | `200 {"seconds_per_credit": 60, "plans": [{"plan": "free", "monthly_credits": 30}, {"plan": "pro", ...}, {"plan": "max", ...}]}`, `Cache-Control: no-store`. What a Credit is worth and what each plan on the plans page includes; `monthly_credits` is left out when the plan has no limit. Show usage as `seconds / seconds_per_credit`. Older servers answer `404`: keep the last known or built-in numbers. No authentication; read-only |
 
 ## Authenticated user
 

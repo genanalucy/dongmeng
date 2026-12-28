@@ -51,7 +51,7 @@ services:
       RECORDINGS_USER_MAX_BYTES: "2147483648"
       # Monthly speech allowances, off by default: see cloud-api/README.md.
       QUOTA_ENABLED: ${QUOTA_ENABLED:-false}
-      QUOTA_MONTHLY_MINUTES: ${QUOTA_MONTHLY_MINUTES:-}
+      PLAN_CREDITS: ${PLAN_CREDITS:-}
       # JWT issuer, audiences, and distinct signing keys are intentionally not
       # committed. Inject them through the deployment secret mechanism.
     ports:
