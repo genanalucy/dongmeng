@@ -142,32 +142,15 @@ func run(logger *slog.Logger) error {
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
-		BaseContext: func(_ net.Listener) context.Context {
-			return rootContext
-		},
+	}
+	listener, err := net.Listen("tcp", cfg.Address)
+	if err != nil {
+		return err
 	}
 
 	// Nothing else deletes these; see store.PruneDeadRefreshFamilies.
 	go pruneExpired(rootContext, database, logger, time.Now)
 
-	serveErrors := make(chan error, 1)
-	go func() {
-		logger.Info("cloud-api listening", "address", cfg.Address, "environment", cfg.Environment, "version", version)
-		serveErrors <- server.ListenAndServe()
-	}()
-
-	select {
-	case err := <-serveErrors:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	case <-rootContext.Done():
-		shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-		if err := server.Shutdown(shutdownContext); err != nil {
-			return errors.New("graceful shutdown timed out")
-		}
-		return nil
-	}
+	logger.Info("cloud-api listening", "address", cfg.Address, "environment", cfg.Environment, "version", version)
+	return serve(rootContext, server, listener, cfg.ShutdownTimeout, logger)
 }

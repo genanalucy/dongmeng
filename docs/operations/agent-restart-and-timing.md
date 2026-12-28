@@ -14,6 +14,10 @@
 - systemd 的 `TimeoutStopSec` 不要小于 20 秒（默认 90 秒，不用改）。用 Docker 的话要设 `stop_grace_period: 20s`，它默认 10 秒就强制结束。
 - 停止时日志里有一行 `event=drained`：`translations` 是当时有几个翻译，`all_finished` 是有没有都等到。
 
+## Cloud 重启时正在处理的请求
+
+收到 `SIGTERM` 后不再接新请求，正在处理的做完再退出，最多等 10 秒（`SHUTDOWN_TIMEOUT`），到点才取消。日志有一行 `cloud-api finished its requests`。用 Docker 的话同样设 `stop_grace_period: 20s`。
+
 ## 翻译有多快
 
 每翻完一句，日志多一行 `event=translation_timing`，单位都是毫秒，不含说话内容：
