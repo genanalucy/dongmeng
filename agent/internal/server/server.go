@@ -893,7 +893,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				return
 			case <-full.C:
 				s.logError(start.SessionID, direction, "queue_overflow", "AUDIO_QUEUE_OVERFLOW", "")
-				emit(browserEvent{Type: "error", Code: "AUDIO_QUEUE_OVERFLOW", Message: "audio queue is full"})
+				// It is the provider that is not taking the audio, so for the client
+				// this is a provider that broke off: reconnect and carry on.
+				emit(browserEvent{Type: "error", Code: "AUDIO_QUEUE_OVERFLOW", Message: "translation session failed"})
 				return
 			}
 		case websocket.MessageText:

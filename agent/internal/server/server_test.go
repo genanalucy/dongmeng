@@ -825,7 +825,9 @@ func TestQueueOverflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if event := readEvent(t, conn); event.Code != "AUDIO_QUEUE_OVERFLOW" {
+	// The apps know the message, not the code: it makes them reconnect and send
+	// what was not translated yet.
+	if event := readEvent(t, conn); event.Code != "AUDIO_QUEUE_OVERFLOW" || event.Message != "translation session failed" {
 		t.Fatalf("expected overflow, got %#v", event)
 	}
 	close(fake.session.blockAudio)
