@@ -105,6 +105,28 @@ func TestHistoryPushBatch(t *testing.T) {
 		}
 	})
 
+	// Face to face the way of pressing may change in the middle. The app keeps
+	// the session, so everything lands in one conversation; a sentence that is
+	// sent again, also as a new operation, is still one sentence.
+	t.Run("a conversation goes on under the same session", func(t *testing.T) {
+		owner := user(t, "batch-one-conversation")
+		session := uuid.New()
+		before, during, after := turn(owner, session), turn(owner, session), turn(owner, session)
+		again := during
+		again.OperationID = uuid.New()
+		for _, push := range [][]domain.HistoryOperationParams{{before, during}, {again, after}, {during, after}} {
+			if _, err := db.ApplyHistoryOperations(ctx, push); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := liveTurns(t, owner); n != 3 {
+			t.Fatalf("%d sentences, want 3", n)
+		}
+		if n := count(t, `SELECT count(*) FROM history_sessions WHERE user_id=$1`, owner); n != 1 {
+			t.Fatalf("%d conversations, want 1", n)
+		}
+	})
+
 	t.Run("the caps hold inside one push", func(t *testing.T) {
 		owner := user(t, "batch-turn-cap")
 		full := fill(t, owner, domain.HistoryMaxLiveTurns-2)
