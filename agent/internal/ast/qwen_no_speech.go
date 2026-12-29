@@ -90,13 +90,27 @@ type qwenSteadySession struct {
 
 	mu      sync.Mutex // guards the rest, never held for long
 	current *qwenSession
-	used    Usage // by the connections before it
+	turnNow *qwenTurn // on a kept connection only
+	used    Usage     // by the connections before it
 }
 
 func (s *qwenSteadySession) session() *qwenSession {
+	session, _ := s.now()
+	return session
+}
+
+func (s *qwenSteadySession) now() (*qwenSession, *qwenTurn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.current
+	return s.current, s.turnNow
+}
+
+func (s *qwenSteadySession) finish(ctx context.Context) error {
+	session, turn := s.now()
+	if turn != nil {
+		return session.endTurn(ctx, turn)
+	}
+	return session.Finish(ctx)
 }
 
 func (s *qwenSteadySession) SendAudio(ctx context.Context, pcm []byte) error {
@@ -123,35 +137,48 @@ func (s *qwenSteadySession) SendAudio(ctx context.Context, pcm []byte) error {
 func (s *qwenSteadySession) Finish(ctx context.Context) error {
 	s.turn.Lock()
 	defer s.turn.Unlock()
-	err := s.session().Finish(ctx)
+	err := s.finish(ctx)
 	if !errors.Is(err, errQwenNoSpeech) {
 		return err
 	}
 	if err := s.renew(ctx); err != nil {
 		return err
 	}
-	return s.session().Finish(ctx)
+	return s.finish(ctx)
 }
 
 func (s *qwenSteadySession) Close() error {
 	s.cancel()
-	return s.session().Close()
+	session, turn := s.now()
+	if turn != nil {
+		return session.leave(turn)
+	}
+	return session.Close()
 }
 
 // Usage adds up every connection of the session.
 func (s *qwenSteadySession) Usage() Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.used.plus(s.current)
+	return s.used.plus(s.current, s.turnNow)
 }
 
-func (u Usage) plus(session *qwenSession) Usage {
+func (u Usage) plus(session *qwenSession, turn *qwenTurn) Usage {
+	session.turnMu.Lock()
+	defer session.turnMu.Unlock()
 	session.endMu.Lock()
 	defer session.endMu.Unlock()
-	u.Connections++
-	u.AudioInTokens += session.usage.Input.Audio
-	u.AudioOutTokens += session.usage.Output.Audio
-	u.TextOutTokens += session.usage.Output.Text
+	used, connections := session.usage, 1
+	if turn != nil {
+		if turn.over {
+			used = turn.used
+		}
+		used, connections = used.since(turn.before), turn.opened
+	}
+	u.Connections += connections
+	u.AudioInTokens += used.Input.Audio
+	u.AudioOutTokens += used.Output.Audio
+	u.TextOutTokens += used.Output.Text
 	return u
 }
 
@@ -169,13 +196,13 @@ func (s *qwenSteadySession) renew(ctx context.Context) error {
 	if time.Since(old.readyAt) < qwenNoSpeechAfter || !time.Now().Before(s.until) {
 		return giveUp(errQwenNoSpeech)
 	}
-	next, err := s.client.open(s.ctx, s.request, s.sink, qwenRenewWithin, time.Until(s.until))
+	next, turn, err := s.client.connect(s.ctx, s.request, s.sink, qwenRenewWithin, time.Until(s.until))
 	if err != nil {
 		return giveUp(err)
 	}
 	s.mu.Lock()
-	s.used = s.used.plus(s.current)
-	s.current = next
+	s.used = s.used.plus(s.current, s.turnNow)
+	s.current, s.turnNow = next, turn
 	s.mu.Unlock()
 	if s.ctx.Err() != nil { // Close came first and saw only the old one.
 		_ = next.Close()

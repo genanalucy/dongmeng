@@ -59,6 +59,7 @@ func NewRoutingClient(volc Client, cfg config.Config) Client {
 type qwenClient struct {
 	apiKey, host string
 	httpClient   *http.Client
+	keeper       *qwenKeeper // nil: every session has a connection of its own
 }
 
 const qwenConnectionLimit = time.Hour
@@ -74,7 +75,11 @@ var (
 const qwenRedialPause = 200 * time.Millisecond
 
 func NewQwenClient(cfg config.Config) Client {
-	return qwenClient{apiKey: cfg.DashScopeAPIKey, host: cfg.QwenAPIHost}
+	client := qwenClient{apiKey: cfg.DashScopeAPIKey, host: cfg.QwenAPIHost}
+	if cfg.QwenKeepConnections {
+		client.keeper = newQwenKeeper()
+	}
+	return client
 }
 func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventSink) (Session, error) {
 	if c.apiKey == "" || c.host == "" {
@@ -82,17 +87,22 @@ func (c qwenClient) Start(ctx context.Context, request StartRequest, sink EventS
 	}
 	steadyCtx, stop := context.WithCancel(ctx)
 	steady := &qwenSteadySession{client: c, request: request, sink: sink, ctx: steadyCtx, cancel: stop, until: time.Now().Add(qwenConnectionLimit)}
-	session, err := c.open(steadyCtx, request, sink, 25*time.Second, qwenConnectionLimit)
+	session, turn, err := c.connect(steadyCtx, request, sink, 25*time.Second, qwenConnectionLimit)
 	if err != nil {
 		stop()
 		return nil, err
 	}
-	steady.current = session
+	steady.current, steady.turnNow = session, turn
 	return steady, nil
 }
 
 // open makes one connection, ready for audio, that lives for limit at most.
 func (c qwenClient) open(ctx context.Context, request StartRequest, sink EventSink, within, limit time.Duration) (*qwenSession, error) {
+	return c.openKept(ctx, request, sink, within, limit, "")
+}
+
+// openKept is open for a connection that is kept under key, unless that is empty.
+func (c qwenClient) openKept(ctx context.Context, request StartRequest, sink EventSink, within, limit time.Duration, key string) (*qwenSession, error) {
 	opening, opened := context.WithTimeout(ctx, within)
 	defer opened()
 	endpoint := url.URL{Scheme: "wss", Host: c.host, Path: "/api-ws/v1/realtime"}
@@ -159,6 +169,10 @@ func (c qwenClient) open(ctx context.Context, request StartRequest, sink EventSi
 		}
 	}
 	s.readyAt = time.Now()
+	if key != "" {
+		s.keeper, s.keepKey, s.past = c.keeper, key, make(map[string]bool)
+		s.begin(sink, 1)
+	}
 	go s.readLoop()
 	go s.watch()
 	go func() {
@@ -228,6 +242,17 @@ type qwenSession struct {
 	noSpeech  bool
 	finishing bool
 	usage     qwenUsage // guarded by endMu
+
+	// Only for a kept connection, see qwen_keep.go. turnMu is taken before endMu.
+	keeper      *qwenKeeper
+	keepKey     string
+	idleSince   time.Time
+	idleTimer   *time.Timer
+	turnMu      sync.Mutex
+	turn        *qwenTurn // nil while nobody uses it
+	audioSent   time.Duration
+	tellsSpeech bool
+	past        map[string]bool // items of turns that are over
 }
 
 // qwenUsage adds up over a connection: the latest report is the total. The
@@ -253,6 +278,18 @@ func (s *qwenSession) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
 		return QwenError{Code: "QWEN_INVALID_PCM"}
 	}
+	s.turnMu.Lock()
+	if s.turn != nil {
+		s.turn.frames++
+	}
+	s.turnMu.Unlock()
+	return s.append(ctx, pcm)
+}
+
+func (s *qwenSession) append(ctx context.Context, pcm []byte) error {
+	s.turnMu.Lock()
+	s.audioSent += time.Duration(len(pcm)) * time.Second / 32000
+	s.turnMu.Unlock()
 	return s.write(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)})
 }
 func (s *qwenSession) Finish(ctx context.Context) error {
@@ -299,7 +336,7 @@ func (s *qwenSession) Close() error {
 }
 func (s *qwenSession) terminal(e Event) {
 	s.Close() // Never retain a billable connection while downstream delivery blocks.
-	s.terminalOnce.Do(func() { s.sink.Emit(e) })
+	s.terminalOnce.Do(func() { s.deliver(e) })
 }
 
 type qwenEvent struct {
@@ -314,6 +351,7 @@ type qwenEvent struct {
 	Transcript     string                 `json:"transcript"`
 	Session        qwenSessionConfig      `json:"session"`
 	PreviousItemID string                 `json:"previous_item_id"`
+	AudioStart     *int64                 `json:"audio_start_ms"`
 	Item           qwenCompletionWireItem `json:"item"`
 	Response       struct {
 		ID     string                   `json:"id"`
@@ -382,6 +420,9 @@ func (s *qwenSession) readLoop() {
 			s.terminal(Event{Type: "error", Code: "QWEN_UPSTREAM_ERROR", Message: "Qwen translation service error", UpstreamCode: upstreamCode(failure.Code)})
 			return
 		}
+		if !s.observe(e) {
+			return
+		}
 		switch e.Type {
 		case "conversation.item.input_audio_transcription.delta":
 			if !s.accumulate(s.source, e.ItemID, e.Delta, "source_partial", "") {
@@ -413,7 +454,7 @@ func (s *qwenSession) readLoop() {
 			s.audioInProgress = true
 			pcm := s.resampler.offer(raw)
 			if len(pcm) > 0 {
-				s.sink.Emit(Event{Type: "tts_audio", Binary: pcm, ReplyID: e.replyID()})
+				s.deliver(Event{Type: "tts_audio", Binary: pcm, ReplyID: e.replyID()})
 			}
 		case "response.audio.done":
 			if len(s.resampler.tail)%2 != 0 {
@@ -444,7 +485,7 @@ func (s *qwenSession) readLoop() {
 			return
 		}
 		for _, completed := range completions.consume(e) {
-			s.sink.Emit(completed)
+			s.deliver(completed)
 		}
 	}
 }
@@ -459,7 +500,7 @@ func (s *qwenSession) accumulate(store map[string]string, id, delta, kind, reply
 }
 func (s *qwenSession) emit(kind, text, replyID string) {
 	if strings.TrimSpace(text) != "" {
-		s.sink.Emit(Event{Type: kind, Message: text, ReplyID: replyID})
+		s.deliver(Event{Type: kind, Message: text, ReplyID: replyID})
 	}
 }
 

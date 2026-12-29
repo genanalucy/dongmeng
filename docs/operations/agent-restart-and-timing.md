@@ -61,7 +61,7 @@ journalctl -u translator-agent --since "1 day ago" -o cat \
 | 字段 | 意思 |
 | --- | --- |
 | `audio_seconds` | App 送来的声音，秒 |
-| `connections` | 用了几条千问连接，平时是 1 |
+| `connections` | 新开了几条千问连接，平时是 1；打开 `QWEN_KEEP_CONNECTIONS` 后，接着用上一句的是 0 |
 | `audio_in_tokens` | 听进去的声音 |
 | `audio_out_tokens` | 念出来的译文 |
 | `text_out_tokens` | 译文的文字 |

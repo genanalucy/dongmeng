@@ -24,6 +24,9 @@ type Config struct {
 	DashScopeAPIKey     string
 	QwenAPIHost         string
 	TranslationProvider string
+	// QwenKeepConnections lets the turns of one conversation share provider
+	// connections instead of opening one each. Off unless set to true.
+	QwenKeepConnections bool
 }
 
 // SessionAuth contains the caller-supplied trust contract for translation-session
@@ -110,6 +113,13 @@ func Load(getenv func(string) string) (Config, error) {
 		parsed, err := url.Parse("https://" + cfg.QwenAPIHost)
 		if err != nil || parsed.Hostname() == "" || parsed.Host != cfg.QwenAPIHost || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || cfg.DashScopeAPIKey == "" {
 			return Config{}, errors.New("incomplete Qwen authentication or endpoint configuration")
+		}
+		switch strings.TrimSpace(getenv("QWEN_KEEP_CONNECTIONS")) {
+		case "", "false":
+		case "true":
+			cfg.QwenKeepConnections = true
+		default:
+			return Config{}, errors.New("QWEN_KEEP_CONNECTIONS must be true or false")
 		}
 		return cfg, nil
 	}
