@@ -23,12 +23,6 @@ func (p *Postgres) CreateEmailSignInCode(ctx context.Context, x domain.CreateEma
 		return domain.ErrInvalid
 	}
 	return p.tx(ctx, func(t pgx.Tx) error {
-		if err := cleanupWindowedRateLimits(ctx, t, "email_verification_rate_limits", now); err != nil {
-			return err
-		}
-		if _, err := t.Exec(ctx, `DELETE FROM email_sign_in_codes WHERE email IN (SELECT email FROM email_sign_in_codes WHERE expires_at<=$1 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, now); err != nil {
-			return storeErr(err)
-		}
 		// Covers the first request for an address, when there is no row to lock.
 		if _, err := t.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "email-sign-in:"+email.String()); err != nil {
 			return storeErr(err)
@@ -57,7 +51,14 @@ func (p *Postgres) CreateEmailSignInCode(ctx context.Context, x domain.CreateEma
 		_, err = t.Exec(ctx, `INSERT INTO email_sign_in_codes(email,code_hash,code_salt,expires_at,attempt_count,sent_at) VALUES($1,$2,$3,$4,0,$5)
 			ON CONFLICT(email) DO UPDATE SET code_hash=EXCLUDED.code_hash,code_salt=EXCLUDED.code_salt,expires_at=EXCLUDED.expires_at,attempt_count=0,sent_at=EXCLUDED.sent_at`,
 			email.String(), x.CodeHash, x.CodeSalt, x.ExpiresAt.UTC(), now)
-		return storeErr(err)
+		if err != nil {
+			return storeErr(err)
+		}
+		// Last, see cleanupWindowedRateLimits.
+		if _, err := t.Exec(ctx, `DELETE FROM email_sign_in_codes WHERE email IN (SELECT email FROM email_sign_in_codes WHERE expires_at<=$1 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, now); err != nil {
+			return storeErr(err)
+		}
+		return cleanupWindowedRateLimits(ctx, t, "email_verification_rate_limits", now)
 	})
 }
 

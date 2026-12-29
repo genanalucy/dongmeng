@@ -106,12 +106,6 @@ func (p *Postgres) RequestRegistrationVerification(ctx context.Context, x domain
 		return verification, domain.ErrInvalid
 	}
 	err = p.tx(ctx, func(t pgx.Tx) error {
-		// Public request traffic performs bounded, idempotent cleanup for both
-		// hashed key types before it updates any rate-limit bucket. The expiry
-		// index keeps this transaction maintenance query efficient without a daemon.
-		if err := cleanupWindowedRateLimits(ctx, t, "email_verification_rate_limits", now); err != nil {
-			return err
-		}
 		// The advisory lock covers the no-row case, where SELECT FOR UPDATE alone
 		// cannot serialize concurrent first requests for the same email.
 		if _, err := t.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, email.String()); err != nil {
@@ -142,8 +136,14 @@ func (p *Postgres) RequestRegistrationVerification(ctx context.Context, x domain
 			VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,0,$7,$7,$7)
 			ON CONFLICT(email) DO UPDATE SET reservation_id=gen_random_uuid(),username=EXCLUDED.username,password_hash=EXCLUDED.password_hash,code_hash=EXCLUDED.code_hash,code_salt=EXCLUDED.code_salt,expires_at=EXCLUDED.expires_at,attempt_count=0,sent_at=EXCLUDED.sent_at,updated_at=EXCLUDED.updated_at
 			RETURNING id,reservation_id,username,email,password_hash,code_hash,code_salt,expires_at,attempt_count,sent_at,created_at,updated_at`, username.String(), email.String(), x.PasswordHash, x.CodeHash, x.CodeSalt, x.ExpiresAt.UTC(), now))
+		if err != nil {
+			return err
+		}
 		verification = created
-		return err
+		// Public request traffic performs bounded, idempotent cleanup for both
+		// hashed key types. The expiry index keeps this query efficient without
+		// a daemon.
+		return cleanupWindowedRateLimits(ctx, t, "email_verification_rate_limits", now)
 	})
 	return verification, err
 }

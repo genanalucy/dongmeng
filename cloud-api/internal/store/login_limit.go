@@ -19,9 +19,6 @@ func (p *Postgres) ReserveLoginAttempt(ctx context.Context, x domain.LoginAttemp
 		return domain.ErrInvalid
 	}
 	return p.tx(ctx, func(t pgx.Tx) error {
-		if err := cleanupWindowedRateLimits(ctx, t, loginLimitTable, now); err != nil {
-			return err
-		}
 		// Always in this order, so two attempts cannot deadlock.
 		for _, limit := range []struct {
 			kind    string
@@ -43,7 +40,7 @@ func (p *Postgres) ReserveLoginAttempt(ctx context.Context, x domain.LoginAttemp
 				return err
 			}
 		}
-		return nil
+		return cleanupWindowedRateLimits(ctx, t, loginLimitTable, now)
 	})
 }
 
