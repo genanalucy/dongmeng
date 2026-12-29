@@ -30,6 +30,7 @@ type hearingProvider struct {
 	deadUpTo atomic.Int32
 
 	dials, finishes, open atomic.Int32
+	textOnly              atomic.Int32 // connections that asked for no speech
 }
 
 func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +57,14 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	language := message["session"].(map[string]any)["translation"].(map[string]any)["language"]
-	write(configuredSession())
+	configured := configuredSession()
+	silent := len(message["session"].(map[string]any)["output_modalities"].([]any)) == 1
+	if silent {
+		// Nothing says that Qwen still names an output format then.
+		p.textOnly.Add(1)
+		delete(configured["session"].(map[string]any)["audio"].(map[string]any), "output")
+	}
+	write(configured)
 	var answers sync.WaitGroup
 	var reporting sync.Mutex
 	used := 0 // the total so far, which never goes down
@@ -69,7 +77,12 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer answers.Done()
 			time.Sleep(wait)
 			write(map[string]any{"type": "conversation.item.created", "previous_item_id": source, "item": map[string]string{"id": reply, "role": "assistant", "type": "message"}})
-			write(map[string]any{"type": "response.audio_transcript.done", "item_id": reply, "response_id": response, "transcript": fmt.Sprintf("%v %d", language, sentence)})
+			if words := fmt.Sprintf("%v %d", language, sentence); silent {
+				write(map[string]any{"type": "response.text.delta", "item_id": reply, "response_id": response, "delta": words})
+				write(map[string]any{"type": "response.text.done", "item_id": reply, "response_id": response, "text": words})
+			} else {
+				write(map[string]any{"type": "response.audio_transcript.done", "item_id": reply, "response_id": response, "transcript": words})
+			}
 			reporting.Lock()
 			used = max(used, 10*int(sentence))
 			write(map[string]any{"type": "response.done", "response": map[string]any{"id": response, "status": "completed",

@@ -108,7 +108,9 @@ func startSessionRequest(request StartRequest) *astproto.TranslateRequest {
 			Channel: 1,
 		},
 		Request: &astproto.ReqParams{
-			Mode:           request.Mode,
+			// Always with speech: subtitles only was never tried here. The server
+			// does not pass the speech on when nobody wants it.
+			Mode:           ModeSpeech,
 			SourceLanguage: request.SourceLanguage,
 			TargetLanguage: request.TargetLanguage,
 		},

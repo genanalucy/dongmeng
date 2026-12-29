@@ -136,8 +136,15 @@ func (c qwenClient) openKept(ctx context.Context, request StartRequest, sink Eve
 	s := &qwenSession{conn: conn, sink: sink, ctx: sessionCtx, cancel: stop, done: make(chan struct{}), renewable: true, source: make(map[string]string), translation: make(map[string]string)}
 	readyCtx, readyCancel := context.WithTimeout(opening, 15*time.Second)
 	defer readyCancel()
+	// Speech is most of what the phone downloads. Do not ask for it when the
+	// user turned it off.
+	silent := request.Mode == ModeSubtitles
+	modalities := []string{"text", "audio"}
+	if silent {
+		modalities = modalities[:1]
+	}
 	update := map[string]any{"type": "session.update", "session": map[string]any{
-		"output_modalities":  []string{"text", "audio"},
+		"output_modalities":  modalities,
 		"audio":              map[string]any{"input": map[string]any{"format": map[string]any{"type": "pcm", "sample_rate": 16000}, "turn_detection": map[string]any{"type": "server_vad"}}},
 		"enable_voice_clone": false,
 		"translation":        map[string]string{"language": request.TargetLanguage},
@@ -161,7 +168,7 @@ func (c qwenClient) openKept(ctx context.Context, request StartRequest, sink Eve
 			return nil, QwenError{Code: "QWEN_SESSION_REJECTED", Upstream: upstreamCode(failure.Code)}
 		}
 		if event.Type == "session.updated" {
-			if !validQwenSession(event.Session) {
+			if !validQwenSession(event.Session, silent) {
 				s.Close()
 				return nil, QwenError{Code: "QWEN_SESSION_FORMAT_MISMATCH"}
 			}
@@ -213,8 +220,9 @@ type qwenSessionConfig struct {
 	} `json:"audio"`
 }
 
-func validQwenSession(s qwenSessionConfig) bool {
-	return s.Model == qwenModel && s.Audio.Input.Format.Type == "pcm" && s.Audio.Input.Format.SampleRate == 16000 && s.Audio.Output.Format.Type == "pcm" && s.Audio.Output.Format.SampleRate == 24000
+func validQwenSession(s qwenSessionConfig, silent bool) bool {
+	return s.Model == qwenModel && s.Audio.Input.Format.Type == "pcm" && s.Audio.Input.Format.SampleRate == 16000 &&
+		(silent || s.Audio.Output.Format.Type == "pcm" && s.Audio.Output.Format.SampleRate == 24000)
 }
 
 type qwenSession struct {

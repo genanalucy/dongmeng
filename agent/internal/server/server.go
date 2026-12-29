@@ -651,6 +651,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			// It is in the log; the client has nothing to do.
 			return
 		case "tts_audio":
+			if start.Mode == ast.ModeSubtitles {
+				return
+			}
 			if len(event.Binary) == 0 || len(event.Binary)%2 != 0 {
 				endUpstream()
 				emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned invalid PCM"})
@@ -994,7 +997,7 @@ func parseStart(payload []byte, authRequired bool, languages speechlang.List) (c
 	if message.Provider != "" && message.Provider != "volcengine" {
 		return connectionStart{}, errors.New("INVALID_START")
 	}
-	if message.Type != "start" || !validUUID(message.SessionID) || message.Mode != "s2s" ||
+	if message.Type != "start" || !validUUID(message.SessionID) || (message.Mode != ast.ModeSpeech && message.Mode != ast.ModeSubtitles) ||
 		!languages.Contains(message.SourceLanguage) || !languages.Contains(message.TargetLanguage) ||
 		message.SourceLanguage == message.TargetLanguage || message.TargetAudioFormat != "pcm" || message.TargetAudioRate != 16000 ||
 		len(message.CandidateLanguages) != 0 || message.Voice != "" ||

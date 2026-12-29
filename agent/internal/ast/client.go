@@ -25,6 +25,12 @@ func ErrorLogID(err error) string {
 	return ""
 }
 
+// What a client wants to get back.
+const (
+	ModeSpeech    = "s2s" // subtitles and the spoken translation
+	ModeSubtitles = "s2t" // subtitles only
+)
+
 // StartRequest is the validated Browser-to-Agent session configuration.
 type StartRequest struct {
 	SessionID              string

@@ -974,3 +974,17 @@ func TestCompletedTurnsRequireExplicitClientCapability(t *testing.T) {
 }
 
 var _ = errors.New
+
+// Subtitles only: whatever the provider still says never reaches the phone.
+func TestSubtitlesOnlySendsNoSpeech(t *testing.T) {
+	ts := testHTTPServer(ttsPreludeClient{})
+	defer ts.Close()
+	conn := dial(t, ts.URL, "http://localhost:5173")
+	defer conn.CloseNow()
+	start(t, conn, map[string]any{"mode": "s2t"})
+	for _, want := range []string{"ready", "translation_final", "finished"} {
+		if event := readEvent(t, conn); event.Type != want {
+			t.Fatalf("got %#v, want %s", event, want)
+		}
+	}
+}

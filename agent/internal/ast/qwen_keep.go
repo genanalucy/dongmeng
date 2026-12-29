@@ -176,6 +176,9 @@ func (c qwenClient) connect(ctx context.Context, request StartRequest, sink Even
 		return session, nil, err
 	}
 	key := request.SessionID + "\x1f" + request.TargetLanguage
+	if request.Mode == ModeSubtitles {
+		key += "\x1f" + ModeSubtitles // such a connection never speaks
+	}
 	if session := c.keeper.take(ctx, key); session != nil {
 		if turn := session.begin(sink, 0); turn != nil {
 			return session, turn, nil
