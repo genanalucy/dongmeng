@@ -988,3 +988,26 @@ func TestSubtitlesOnlySendsNoSpeech(t *testing.T) {
 		}
 	}
 }
+
+// The app reads INVALID_START as an agent too old for its start message and
+// connects again another way. Anything wrong later must not look like that.
+func TestAWrongMessageAfterStartIsNotAWrongStart(t *testing.T) {
+	server := testHTTPServer(&fakeClient{})
+	defer server.Close()
+	for _, message := range []string{`{"type":"stop"}`, `{"type":"finish","x":1}`, `{`} {
+		conn := dial(t, server.URL, "http://127.0.0.1:5173")
+		start(t, conn, nil)
+		if event := readEvent(t, conn); event.Type != "ready" {
+			t.Fatalf("event = %+v", event)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if err := conn.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if event := readEvent(t, conn); event.Type != "error" || event.Code != "INVALID_MESSAGE" {
+			t.Errorf("%s: event = %+v", message, event)
+		}
+		_ = conn.CloseNow()
+	}
+}

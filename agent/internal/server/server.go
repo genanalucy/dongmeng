@@ -912,8 +912,8 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 		case websocket.MessageText:
 			if err := validateFinish(payload); err != nil {
-				s.logError(start.SessionID, direction, "message_rejected", errorCode(err), "")
-				emit(browserEvent{Type: "error", Code: errorCode(err), Message: "invalid session message"})
+				s.logError(start.SessionID, direction, "message_rejected", "INVALID_MESSAGE", "")
+				emit(browserEvent{Type: "error", Code: "INVALID_MESSAGE", Message: "invalid session message"})
 				return
 			}
 			if finished {
