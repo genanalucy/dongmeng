@@ -293,3 +293,46 @@ func TestAccountUsageSessionsListsOnePairBetweenLocalDates(t *testing.T) {
 		t.Fatal("three sessions under the default limit were reported as truncated")
 	}
 }
+
+// The day the clocks change has no midnight in Chile. Asking for it, for the
+// days that end there, or for the ones before must still mean that day.
+func TestAccountUsageDatesWithoutMidnight(t *testing.T) {
+	santiago, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Skip("time zone database unavailable")
+	}
+	store := &usageStatsTestStore{}
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	handler := api{store: store, now: func() time.Time { return now }}
+	get := func(handle http.HandlerFunc, query string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/?tz=America/Santiago&"+query, nil)
+		request = request.WithContext(context.WithValue(request.Context(), principalKey{}, principal{id: usageStatsOwner, role: "user"}))
+		response := httptest.NewRecorder()
+		handle(response, request)
+		return response
+	}
+	changed := time.Date(2026, 9, 6, 1, 0, 0, 0, santiago)
+	next := time.Date(2026, 9, 7, 0, 0, 0, 0, santiago)
+
+	response := get(handler.accountUsageSessions, "from=2026-09-06&to=2026-09-06")
+	if response.Code != http.StatusOK || !store.listFilter.Since.Equal(changed) || !store.listFilter.Until.Equal(next) || !strings.Contains(response.Body.String(), `"from":"2026-09-06"`) {
+		t.Fatalf("one day = %d %s..%s %s", response.Code, store.listFilter.Since, store.listFilter.Until, response.Body.String())
+	}
+	if response := get(handler.accountUsageSessions, "from=2026-08-05&to=2026-09-05"); response.Code != http.StatusBadRequest {
+		t.Fatalf("32 days = %d", response.Code)
+	}
+	if response := get(handler.accountUsageSessions, "from=2026-08-06&to=2026-09-05"); response.Code != http.StatusOK || !store.listFilter.Until.Equal(changed) {
+		t.Fatalf("31 days = %d, until %s", response.Code, store.listFilter.Until)
+	}
+
+	store.sessions = []domain.UsageStatsSession{{StartedAt: changed.Add(time.Hour), AudioSeconds: 60}}
+	var body domain.UsageStats
+	response = get(handler.accountUsageStats, "days=1&end=2026-09-06")
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.From != "2026-09-06" || body.To != "2026-09-06" || body.Totals.Seconds != 60 {
+		t.Fatalf("that day = %d %s", response.Code, response.Body.String())
+	}
+	response = get(handler.accountUsageStats, "days=1&end=2026-09-07&previous_days=1")
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.Previous == nil || body.Previous.From != "2026-09-06" || body.Previous.To != "2026-09-06" || body.Previous.Seconds != 60 {
+		t.Fatalf("the day after = %d %s", response.Code, response.Body.String())
+	}
+}

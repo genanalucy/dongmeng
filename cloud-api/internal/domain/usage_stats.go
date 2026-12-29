@@ -103,17 +103,37 @@ type UsageStatsPrevious struct {
 	ActiveDays int    `json:"active_days"`
 }
 
+// LocalDay returns the first instant of a calendar day in location; day may lie
+// outside the month, as for time.Date. That is usually 00:00, but some zones
+// change their clocks at midnight: then the day has no 00:00, and time.Date may
+// answer with 23:00 of the day before, or it has two, and the earlier counts.
+func LocalDay(year int, month time.Month, day int, location *time.Location) time.Time {
+	date := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+	start := time.Date(year, month, day, 0, 0, 0, 0, location)
+	if start.Format(time.DateOnly) < date {
+		_, change := start.ZoneBounds()
+		return change
+	}
+	if change, _ := start.ZoneBounds(); !change.IsZero() {
+		if before := change.Add(-time.Nanosecond); before.Format(time.DateOnly) == date {
+			_, earlier := before.Zone()
+			_, later := start.Zone()
+			return start.Add(time.Duration(later-earlier) * time.Second)
+		}
+	}
+	return start
+}
+
 // UsageStatsWindow returns the window's first instant, the instant right after
 // it, and its local calendar days: `days` days ending with the local day that
 // contains end.
 func UsageStatsWindow(end time.Time, location *time.Location, days int) (time.Time, time.Time, []time.Time) {
 	local := end.In(location)
-	last := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)
-	out := make([]time.Time, days)
+	out := make([]time.Time, days+1)
 	for index := range out {
-		out[index] = last.AddDate(0, 0, index-days+1)
+		out[index] = LocalDay(local.Year(), local.Month(), local.Day()+index-days+1, location)
 	}
-	return out[0], last.AddDate(0, 0, 1), out
+	return out[0], out[days], out[:days:days]
 }
 
 // SummarizeUsage buckets sessions into the window's local days, local start

@@ -108,3 +108,45 @@ func TestSummarizeUsageEmptyWindowKeepsEveryDay(t *testing.T) {
 		t.Fatalf("empty stats = %s..%s, %d days, languages %#v, truncated %v", stats.From, stats.To, len(stats.Days), stats.Languages, stats.Truncated)
 	}
 }
+
+// Some zones change their clocks at midnight, so once a year a day has no
+// 00:00 (or has it twice). Every date must still appear exactly once, start
+// where the one before ends, and count what was used on it.
+func TestUsageWindowKeepsDaysWithoutMidnight(t *testing.T) {
+	for zone, changes := range map[string][]string{
+		"America/Santiago": {"2026-09-06", "2026-04-05"},
+		"America/Havana":   {"2026-03-08", "2026-11-01"},
+		"Africa/Cairo":     {"2026-04-24", "2026-10-30"},
+		"Asia/Beirut":      {"2026-03-29", "2026-10-25"},
+		"Australia/Sydney": {"2026-10-04", "2026-04-05"},
+	} {
+		location, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Skip("time zone database unavailable")
+		}
+		for _, change := range changes {
+			date, _ := time.Parse(time.DateOnly, change)
+			for ahead := range 3 {
+				end := date.AddDate(0, 0, ahead)
+				since, until, window := UsageStatsWindow(LocalDay(end.Year(), end.Month(), end.Day(), location), location, 5)
+				if !since.Equal(window[0]) {
+					t.Fatalf("%s %s: window starts at %s, first day at %s", zone, change, since, window[0])
+				}
+				for i, start := range append(window[1:len(window):len(window)], until) {
+					want := end.AddDate(0, 0, i-3).Format(time.DateOnly)
+					if got := start.Format(time.DateOnly); got != want {
+						t.Fatalf("%s %s: day %d is %s, want %s", zone, change, i+1, got, want)
+					}
+					if before := start.Add(-time.Nanosecond).Format(time.DateOnly); before >= want {
+						t.Fatalf("%s: %s does not start at %s, it had begun before", zone, want, start)
+					}
+				}
+				noon := time.Date(date.Year(), date.Month(), date.Day(), 12, 0, 0, 0, location)
+				stats := SummarizeUsage([]UsageStatsSession{{StartedAt: noon, AudioSeconds: 60}}, window[4], location, 5, false)
+				if day := stats.Days[4-ahead]; day.Date != change || day.Seconds != 60 || stats.Totals.ActiveDays != 1 {
+					t.Fatalf("%s: %s = %#v, active days %d", zone, change, day, stats.Totals.ActiveDays)
+				}
+			}
+		}
+	}
+}

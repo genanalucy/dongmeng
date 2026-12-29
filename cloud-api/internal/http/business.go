@@ -1021,7 +1021,7 @@ func (a api) accountUsageStats(w http.ResponseWriter, r *http.Request) {
 	since, until, _ := domain.UsageStatsWindow(end, location, days)
 	from, previousEnd := since, time.Time{}
 	if previousDays > 0 {
-		previousEnd = since.In(location).AddDate(0, 0, -1)
+		previousEnd = domain.LocalDay(since.Year(), since.Month(), since.Day()-1, location)
 		from, _, _ = domain.UsageStatsWindow(previousEnd, location, previousDays)
 	}
 	sessions, err := a.store.ListUsageStatsSessions(r.Context(), p.id, from, until, domain.MaxUsageStatsSessions+1)
@@ -1056,12 +1056,15 @@ func usageTimeZone(r *http.Request) (*time.Location, error) {
 
 // usageDate parses a local calendar date that is not after today.
 func usageDate(text string, location *time.Location, now time.Time) (time.Time, error) {
-	date, err := time.ParseInLocation(time.DateOnly, text, location)
-	local := now.In(location)
-	if err != nil || date.After(time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)) {
+	date, err := time.Parse(time.DateOnly, text)
+	if err != nil {
 		return time.Time{}, domain.ErrInvalid
 	}
-	return date, nil
+	start := domain.LocalDay(date.Year(), date.Month(), date.Day(), location)
+	if start.After(now) {
+		return time.Time{}, domain.ErrInvalid
+	}
+	return start, nil
 }
 
 // accountUsageSessions lists the caller's billed sessions between two local
@@ -1080,7 +1083,7 @@ func (a api) accountUsageSessions(w http.ResponseWriter, r *http.Request) {
 	to, toErr := usageDate(query.Get("to"), location, now)
 	// The range is compared in calendar days: across a daylight saving change
 	// a day is 23 or 25 hours, so counting hours let a 32-day range through.
-	if fromErr != nil || toErr != nil || to.Before(from) || !to.Before(from.AddDate(0, 0, domain.MaxUsageSessionsDays)) {
+	if fromErr != nil || toErr != nil || to.Before(from) || !to.Before(domain.LocalDay(from.Year(), from.Month(), from.Day()+domain.MaxUsageSessionsDays, location)) {
 		inputError(w, r)
 		return
 	}
@@ -1098,7 +1101,7 @@ func (a api) accountUsageSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := current(r)
 	sessions, err := a.store.ListUsageSessions(r.Context(), p.id, domain.UsageSessionsFilter{
-		Since: from, Until: to.AddDate(0, 0, 1), SourceLanguage: source, TargetLanguage: target, Limit: limit + 1,
+		Since: from, Until: domain.LocalDay(to.Year(), to.Month(), to.Day()+1, location), SourceLanguage: source, TargetLanguage: target, Limit: limit + 1,
 	})
 	if err != nil {
 		domainError(w, r, err)
