@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/dngmeng/cloud-api/internal/auth"
@@ -48,7 +49,7 @@ func (a api) appleSignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, err := a.apple.Verify(r.Context(), x.IdentityToken, x.Nonce)
 	if err != nil {
-		writeError(w, r, http.StatusUnauthorized, "invalid_apple_token")
+		appleTokenError(w, r, err)
 		return
 	}
 	email := ""
@@ -84,6 +85,17 @@ func (a api) appleSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.issueTokensWith(w, r, result.User, map[string]any{"created": result.Created})
+}
+
+// appleTokenError answers 503 when Apple could not be asked: the user did
+// nothing wrong, trying again later helps, and the health check counts it.
+func appleTokenError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, auth.ErrAppleUnavailable) {
+		slog.ErrorContext(r.Context(), "apple keys unavailable", append([]any{"request_id", RequestIDFromContext(r.Context())}, failureKind(err)...)...)
+		writeError(w, r, http.StatusServiceUnavailable, "apple_unavailable")
+		return
+	}
+	writeError(w, r, http.StatusUnauthorized, "invalid_apple_token")
 }
 
 // newAppleAccountSecrets returns a random username and an unusable password

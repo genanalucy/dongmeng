@@ -1212,7 +1212,7 @@ func (a api) accountIdentity(w http.ResponseWriter, r *http.Request) {
 		}
 		identity, err := a.apple.Verify(r.Context(), request.AppleIdentityToken, request.AppleNonce)
 		if err != nil {
-			writeError(w, r, http.StatusUnauthorized, "invalid_apple_token")
+			appleTokenError(w, r, err)
 			return
 		}
 		params.AppleSubject = identity.Subject

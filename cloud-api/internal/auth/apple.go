@@ -44,6 +44,9 @@ const (
 var (
 	ErrAppleTokenInvalid = errors.New("invalid apple identity token")
 	ErrAppleKeyNotFound  = errors.New("apple signing key not found")
+	// ErrAppleUnavailable means that Apple could not be asked for its keys. It
+	// says nothing about the token.
+	ErrAppleUnavailable = errors.New("apple keys unavailable")
 )
 
 // AppleIdentity is the verified subset of an identity token. Subject is the
@@ -122,6 +125,9 @@ func (v AppleVerifier) Verify(ctx context.Context, identityToken, rawNonce strin
 		}
 		return v.Keys.Key(ctx, kid)
 	})
+	if errors.Is(err, ErrAppleUnavailable) {
+		return AppleIdentity{}, err
+	}
 	if err != nil {
 		return AppleIdentity{}, fmt.Errorf("%w: %v", ErrAppleTokenInvalid, err)
 	}
@@ -254,7 +260,7 @@ func (s *AppleJWKS) refresh(done chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.failure, s.failedAt = err, s.now()
+		s.failure, s.failedAt = fmt.Errorf("%w: %w", ErrAppleUnavailable, err), s.now()
 	} else {
 		s.keys, s.fetchedAt, s.failure = keys, s.now(), nil
 	}

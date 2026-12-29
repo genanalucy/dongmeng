@@ -192,6 +192,7 @@ func TestAccountIdentityConfirmations(t *testing.T) {
 		{name: "apple without nonce", body: `{"username":"new_name","apple_identity_token":"jwt"}`, apple: verifier, status: 400, code: "invalid_request"},
 		{name: "apple off", body: `{"username":"new_name","apple_identity_token":"jwt","apple_nonce":"raw"}`, status: 503, code: "apple_sign_in_not_enabled"},
 		{name: "apple refused", body: `{"username":"new_name","apple_identity_token":"jwt","apple_nonce":"raw"}`, apple: &fakeAppleVerifier{err: auth.ErrAppleTokenInvalid}, status: 401, code: "invalid_apple_token"},
+		{name: "apple down", body: `{"username":"new_name","apple_identity_token":"jwt","apple_nonce":"raw"}`, apple: &fakeAppleVerifier{err: auth.ErrAppleUnavailable}, status: 503, code: "apple_unavailable"},
 		{name: "codes off", body: `{"username":"new_name","email_code":"111111"}`, status: 503, code: "email_sign_in_not_enabled"},
 		{name: "wrong code", body: `{"username":"new_name","email_code":"111111"}`, email: true, storeErr: domain.ErrEmailCodeInvalid, status: 400, code: "invalid_email_code"},
 		{name: "unproven address", body: `{"username":"new_name","email":"new@example.test","apple_identity_token":"jwt","apple_nonce":"raw"}`, apple: verifier, storeErr: domain.ErrEmailNotVerified, status: 409, code: "email_not_verified"},

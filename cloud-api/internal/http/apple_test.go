@@ -128,6 +128,7 @@ func TestAppleSignInErrors(t *testing.T) {
 		{"missing token", appleTestAPI(storeReturning(nil), okVerifier), `{"nonce":"n"}`, 400, ""},
 		{"oversized token", appleTestAPI(storeReturning(nil), okVerifier), `{"identity_token":"` + strings.Repeat("x", maxAppleIdentityTokenBytes+1) + `","nonce":"n"}`, 400, ""},
 		{"bad token", appleTestAPI(storeReturning(nil), &fakeAppleVerifier{err: auth.ErrAppleTokenInvalid}), `{"identity_token":"j","nonce":"n"}`, 401, "invalid_apple_token"},
+		{"apple down", appleTestAPI(storeReturning(nil), &fakeAppleVerifier{err: auth.ErrAppleUnavailable}), `{"identity_token":"j","nonce":"n"}`, 503, "apple_unavailable"},
 		{"email in use", appleTestAPI(storeReturning(domain.ErrConflict), okVerifier), `{"identity_token":"j","nonce":"n"}`, 409, "email_in_use"},
 		{"disabled account", appleTestAPI(storeReturning(domain.ErrForbidden), okVerifier), `{"identity_token":"j","nonce":"n"}`, 403, "account_disabled"},
 		{"store failure", appleTestAPI(storeReturning(errors.New("db down")), okVerifier), `{"identity_token":"j","nonce":"n"}`, 500, "internal_error"},

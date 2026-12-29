@@ -329,6 +329,23 @@ func TestAppleJWKSPausesBrieflyAfterAFailure(t *testing.T) {
 	}
 }
 
+// When Apple cannot be asked, nothing is known about the token. Calling it
+// invalid blames the user and hides the outage from the error count.
+func TestAppleVerifierDoesNotCallATokenInvalidWhenAppleIsDown(t *testing.T) {
+	key := appleTestKey(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+	defer server.Close()
+	verifier := testAppleVerifier(key)
+	verifier.Keys = &AppleJWKS{URL: server.URL, Client: server.Client()}
+	// The second one is answered from the remembered failure.
+	for range 2 {
+		_, err := verifier.Verify(context.Background(), signAppleToken(t, key, "kid-1", validAppleClaims("n")), "n")
+		if err == nil || errors.Is(err, ErrAppleTokenInvalid) {
+			t.Fatalf("Apple is down: %v", err)
+		}
+	}
+}
+
 func TestParseAppleJWKSRejectsUnusableDocuments(t *testing.T) {
 	for _, body := range []string{`{}`, `{"keys":[{"kty":"EC","kid":"x"}]}`, `{"keys":[{"kty":"RSA","kid":"x","n":"AQAB","e":"AQAB"}]}`, `not json`} {
 		if _, err := ParseAppleJWKS(strings.NewReader(body)); err == nil {
