@@ -25,10 +25,26 @@ func storeErr(err error) error {
 		return domain.ErrNotFound
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return domain.ErrConflict
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return domain.ErrConflict
+		case "22021":
+			// Text with a zero byte: only a caller can have sent it.
+			return domain.ErrInvalid
+		}
 	}
 	return err
+}
+
+// ownerErr is storeErr for a row filed under another of the same user's: when
+// that one is unknown or someone else's, it is missing.
+func ownerErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		return domain.ErrNotFound
+	}
+	return storeErr(err)
 }
 func (p *Postgres) tx(ctx context.Context, f func(pgx.Tx) error) error {
 	if p == nil || p.pool == nil {
@@ -460,7 +476,7 @@ func (p *Postgres) createSessionWithLimit(ctx context.Context, s domain.Translat
 			return err
 		}
 		if _, err := t.Exec(ctx, `INSERT INTO user_devices(user_id,install_id,last_seen_at) VALUES($1,$2,$3) ON CONFLICT(user_id,install_id) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at`, s.UserID, s.InstallID, now.UTC()); err != nil {
-			return err
+			return storeErr(err)
 		}
 		var active int
 		if err := t.QueryRow(ctx, `SELECT count(*) FROM translation_sessions WHERE user_id=$1 AND expires_at>$2 AND ended_at IS NULL AND revoked_at IS NULL`, s.UserID, now.UTC()).Scan(&active); err != nil {
@@ -505,7 +521,7 @@ func (p *Postgres) createSessionWithLimit(ctx context.Context, s domain.Translat
 func (p *Postgres) CreateUsageRecord(ctx context.Context, x domain.CreateUsageParams) error {
 	tag, err := p.pool.Exec(ctx, `INSERT INTO usage_records(user_id,session_id,audio_seconds,characters,created_at) VALUES($1,$2,$3,$4,$5)`, x.UserID, x.SessionID, x.AudioSeconds, x.Characters, x.Now.UTC())
 	if err != nil {
-		return storeErr(err)
+		return ownerErr(err)
 	}
 	if tag.RowsAffected() != 1 {
 		return domain.ErrNotFound
@@ -520,7 +536,7 @@ func (p *Postgres) CreateFeedbackConsent(ctx context.Context, user uuid.UUID, gr
 func (p *Postgres) CreateFeedbackArtifact(ctx context.Context, x domain.CreateArtifactParams) (domain.FeedbackArtifact, error) {
 	var a domain.FeedbackArtifact
 	err := p.pool.QueryRow(ctx, `INSERT INTO feedback_artifacts(user_id,consent_id,object_key,expires_at,created_at) VALUES($1,$2,$3,$4,$5) RETURNING id,user_id,consent_id,object_key,expires_at,created_at`, x.UserID, x.ConsentID, x.ObjectKey, x.ExpiresAt.UTC(), x.Now.UTC()).Scan(&a.ID, &a.UserID, &a.ConsentID, &a.ObjectKey, &a.ExpiresAt, &a.CreatedAt)
-	return a, storeErr(err)
+	return a, ownerErr(err)
 }
 func (p *Postgres) FeedbackArtifact(ctx context.Context, user, id uuid.UUID) (domain.FeedbackArtifact, error) {
 	var a domain.FeedbackArtifact
@@ -530,7 +546,7 @@ func (p *Postgres) FeedbackArtifact(ctx context.Context, user, id uuid.UUID) (do
 func (p *Postgres) ListUsers(ctx context.Context, search string, limit, offset int) ([]domain.User, error) {
 	rows, err := p.query(ctx, `SELECT id,COALESCE(username,''),COALESCE(phone,''),email,role,created_at,disabled_at FROM users WHERE $1='' OR email ILIKE '%' || $1 || '%' OR username ILIKE '%' || $1 || '%' OR id::text=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3`, search, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, storeErr(err)
 	}
 	defer rows.Close()
 	out := []domain.User{}
@@ -542,7 +558,7 @@ func (p *Postgres) ListUsers(ctx context.Context, search string, limit, offset i
 		user.Email = publicEmail(user.Email)
 		out = append(out, user)
 	}
-	return out, rows.Err()
+	return out, storeErr(rows.Err())
 }
 func (p *Postgres) ListTranslationSessions(ctx context.Context, user uuid.UUID, limit, offset int) ([]domain.TranslationSession, error) {
 	rows, err := p.pool.Query(ctx, `SELECT id,user_id,entitlement_id,install_id,jti,expires_at,created_at,ended_at,revoked_at,COALESCE(termination_reason,'') FROM translation_sessions WHERE user_id=$1 ORDER BY expires_at DESC,id DESC LIMIT $2 OFFSET $3`, user, limit, offset)

@@ -389,6 +389,13 @@ func TestRecordingUploadRejectsBadRequestsWithoutLeftovers(t *testing.T) {
 		"connection dropped": {func(r *http.Request) {
 			r.Body = io.NopCloser(io.MultiReader(io.LimitReader(r.Body, 500), brokenReader{}))
 		}, 400, "invalid_request"},
+		// Its own time zone moves it out of the years an answer can carry.
+		"started after year 9999": {func(r *http.Request) {
+			r.Header.Set("X-LiveTrans-Recording-Started-At", "9999-12-31T23:00:00-08:00")
+		}, 400, "invalid_request"},
+		"started before year 0": {func(r *http.Request) {
+			r.Header.Set("X-LiveTrans-Recording-Started-At", "0000-01-01T00:00:00+08:00")
+		}, 400, "invalid_request"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRecordingFixture(t)

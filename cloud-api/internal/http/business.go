@@ -9,12 +9,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/domain"
@@ -1382,7 +1384,7 @@ func (a api) usage(w http.ResponseWriter, r *http.Request) {
 		AudioSeconds int       `json:"audio_seconds"`
 		Characters   int       `json:"characters"`
 	}
-	if decode(w, r, &x) != nil || x.SessionID == uuid.Nil || x.AudioSeconds < 0 || x.Characters < 0 {
+	if decode(w, r, &x) != nil || x.SessionID == uuid.Nil || x.AudioSeconds < 0 || x.AudioSeconds > math.MaxInt32 || x.Characters < 0 || x.Characters > math.MaxInt32 {
 		inputError(w, r)
 		return
 	}
@@ -1415,7 +1417,7 @@ func (a api) artifact(w http.ResponseWriter, r *http.Request) {
 		ConsentID uuid.UUID `json:"consent_id"`
 		ObjectKey string    `json:"object_key"`
 	}
-	if decode(w, r, &x) != nil || x.ConsentID == uuid.Nil || strings.TrimSpace(x.ObjectKey) != x.ObjectKey || x.ObjectKey == "" {
+	if decode(w, r, &x) != nil || x.ConsentID == uuid.Nil || strings.TrimSpace(x.ObjectKey) != x.ObjectKey || x.ObjectKey == "" || utf8.RuneCountInString(x.ObjectKey) > 1024 {
 		inputError(w, r)
 		return
 	}

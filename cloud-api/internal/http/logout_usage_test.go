@@ -85,6 +85,7 @@ func TestUsageBelongsToTheCaller(t *testing.T) {
 		{"reported again", token, body, domain.ErrConflict, http.StatusConflict},
 		{"someone else's session", token, body, domain.ErrNotFound, http.StatusNotFound},
 		{"below zero", token, strings.Replace(body, ":7", ":-7", 1), nil, http.StatusBadRequest},
+		{"more than can be stored", token, strings.Replace(body, ":7", ":2147483648", 1), nil, http.StatusBadRequest},
 		{"no session", token, `{"audio_seconds":7}`, nil, http.StatusBadRequest},
 		{"signed out", "", body, nil, http.StatusUnauthorized},
 	} {
@@ -101,5 +102,14 @@ func TestUsageBelongsToTheCaller(t *testing.T) {
 				t.Fatalf("filed %+v", store.usage[0])
 			}
 		})
+	}
+}
+
+// The database takes 1,024 characters; a longer key is refused before it.
+func TestArtifactKeyIsNotTooLong(t *testing.T) {
+	token := adminAccessToken(t, agentTestTokenIssuer(), uuid.New(), domain.RoleUser, agentTestNow)
+	body := `{"consent_id":"` + uuid.NewString() + `","object_key":"` + strings.Repeat("k", 1025) + `"}`
+	if response := accountRequest(logoutUsageRouter(&logoutUsageStore{}), http.MethodPost, "/api/v1/feedback/artifacts", token, body); response.Code != http.StatusBadRequest {
+		t.Fatalf("%d %s", response.Code, response.Body)
 	}
 }

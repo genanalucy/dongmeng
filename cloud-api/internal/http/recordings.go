@@ -132,7 +132,9 @@ func (a api) recordingUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	startedAt, startedErr := time.Parse(time.RFC3339, r.Header.Get(recordingStartedAtHeader))
 	duration, durationErr := strconv.ParseInt(r.Header.Get(recordingDurationMSHeader), 10, 64)
-	if startedErr != nil || startedAt.IsZero() || durationErr != nil || duration < 1 || duration > maxRecordingDurationMS {
+	// In UTC, as it is stored and answered; JSON has no years beyond 0 to 9999.
+	startedAt = startedAt.UTC().Truncate(time.Microsecond)
+	if startedErr != nil || startedAt.IsZero() || startedAt.Year() < 0 || startedAt.Year() > 9999 || durationErr != nil || duration < 1 || duration > maxRecordingDurationMS {
 		inputError(w, r)
 		return
 	}
@@ -158,7 +160,7 @@ func (a api) recordingUpload(w http.ResponseWriter, r *http.Request) {
 	recording, begun, err := a.store.BeginRecording(r.Context(), domain.Recording{
 		ID: uuid.New(), UserID: p.id, SessionID: sessionID, RecordingID: recordingID,
 		KeyVersion: a.historyCipher.KeyVersion(), SizeBytes: size, DurationMS: duration,
-		ContentType: domain.RecordingContentType, StartedAt: startedAt.UTC().Truncate(time.Microsecond), CreatedAt: a.now().UTC(),
+		ContentType: domain.RecordingContentType, StartedAt: startedAt, CreatedAt: a.now().UTC(),
 	}, a.recordingUserMaxBytes)
 	if err != nil {
 		recordingError(w, r, err)
