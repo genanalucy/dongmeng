@@ -93,6 +93,19 @@ func (k *qwenKeeper) forget(key string, gone *qwenSession) (found bool) {
 	return found
 }
 
+// drop closes what is idle under key. When one connection broke, the others
+// may be gone as well without anybody knowing, and the app tries only once more.
+func (k *qwenKeeper) drop(key string) {
+	k.mu.Lock()
+	idle := k.idle[key]
+	delete(k.idle, key)
+	k.mu.Unlock()
+	for _, s := range idle {
+		s.idleTimer.Stop()
+		_ = s.Close()
+	}
+}
+
 // take lends a connection that is alive, the one used last first.
 func (k *qwenKeeper) take(ctx context.Context, key string) *qwenSession {
 	for ctx.Err() == nil {
@@ -277,9 +290,7 @@ func (s *qwenSession) observe(e qwenEvent) bool {
 			}
 		}
 	}
-	if turn != nil {
-		turn.lastEvent = time.Now()
-	}
+	s.handling = !stray
 	complete := stray && turn != nil && !turn.finishedAt.IsZero() && len(turn.heard) > 0 && turn.settled()
 	s.turnMu.Unlock()
 	if complete {
@@ -288,6 +299,20 @@ func (s *qwenSession) observe(e qwenEvent) bool {
 		s.terminal(Event{Type: "error", Code: "QWEN_CONNECTION_CLOSED", Message: "translation connection closed before completion"})
 	}
 	return !stray
+}
+
+// handled says that everything an event brought was delivered. The turn must not
+// end before: on a slow network the app may take long to accept it.
+func (s *qwenSession) handled() {
+	if s.keeper == nil {
+		return
+	}
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	s.handling = false
+	if s.turn != nil {
+		s.turn.lastEvent = time.Now()
+	}
 }
 
 // endTurn asks for the rest of the turn without ending the connection.
@@ -346,7 +371,7 @@ func (s *qwenSession) awaitTurn(turn *qwenTurn) {
 		}
 		done, unsure := false, false
 		switch {
-		case waited < qwenTurnSettles:
+		case s.handling || waited < qwenTurnSettles:
 		case len(turn.heard) == 0:
 			// Nothing was said, or it was not noticed yet. Only believe the
 			// first of a touch, on a connection that reports speech at all.

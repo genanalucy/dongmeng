@@ -253,6 +253,7 @@ type qwenSession struct {
 	audioSent   time.Duration
 	tellsSpeech bool
 	past        map[string]bool // items of turns that are over
+	handling    bool            // readLoop still delivers what an event brought
 }
 
 // qwenUsage adds up over a connection: the latest report is the total. The
@@ -290,7 +291,11 @@ func (s *qwenSession) append(ctx context.Context, pcm []byte) error {
 	s.turnMu.Lock()
 	s.audioSent += time.Duration(len(pcm)) * time.Second / 32000
 	s.turnMu.Unlock()
-	return s.write(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)})
+	err := s.write(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)})
+	if err != nil && s.keeper != nil {
+		s.keeper.drop(s.keepKey)
+	}
+	return err
 }
 func (s *qwenSession) Finish(ctx context.Context) error {
 	s.endMu.Lock()
@@ -336,6 +341,9 @@ func (s *qwenSession) Close() error {
 }
 func (s *qwenSession) terminal(e Event) {
 	s.Close() // Never retain a billable connection while downstream delivery blocks.
+	if e.Type == "error" && s.keeper != nil {
+		s.keeper.drop(s.keepKey)
+	}
 	s.terminalOnce.Do(func() { s.deliver(e) })
 }
 
@@ -487,6 +495,7 @@ func (s *qwenSession) readLoop() {
 		for _, completed := range completions.consume(e) {
 			s.deliver(completed)
 		}
+		s.handled()
 	}
 }
 func (s *qwenSession) accumulate(store map[string]string, id, delta, kind, replyID string) bool {

@@ -26,6 +26,9 @@ type hearingProvider struct {
 	deaf   byte          // this one gets no answer before session.finish
 	quits  time.Duration // hangs up this long after the first answer
 
+	dead     atomic.Bool // the first deadUpTo connections end at the next audio
+	deadUpTo atomic.Int32
+
 	dials, finishes, open atomic.Int32
 }
 
@@ -55,7 +58,10 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	language := message["session"].(map[string]any)["translation"].(map[string]any)["language"]
 	write(configuredSession())
 	var answers sync.WaitGroup
+	var reporting sync.Mutex
+	used := 0 // the total so far, which never goes down
 	var noticed atomic.Bool
+	opened := p.dials.Load()
 	translate := func(sentence byte, wait time.Duration) {
 		source, reply, response := fmt.Sprintf("s%d", sentence), fmt.Sprintf("t%d", sentence), fmt.Sprintf("r%d", sentence)
 		answers.Add(1)
@@ -64,9 +70,12 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(wait)
 			write(map[string]any{"type": "conversation.item.created", "previous_item_id": source, "item": map[string]string{"id": reply, "role": "assistant", "type": "message"}})
 			write(map[string]any{"type": "response.audio_transcript.done", "item_id": reply, "response_id": response, "transcript": fmt.Sprintf("%v %d", language, sentence)})
+			reporting.Lock()
+			used = max(used, 10*int(sentence))
 			write(map[string]any{"type": "response.done", "response": map[string]any{"id": response, "status": "completed",
 				"output": []map[string]string{{"id": reply, "role": "assistant", "type": "message"}},
-				"usage":  map[string]any{"input_tokens_details": map[string]int{"audio_tokens": 10 * int(sentence)}}}})
+				"usage":  map[string]any{"input_tokens_details": map[string]int{"audio_tokens": used}}}})
+			reporting.Unlock()
 			// The order of source and translation is not fixed.
 			write(map[string]any{"type": "conversation.item.input_audio_transcription.completed", "item_id": source, "transcript": fmt.Sprintf("source %d", sentence)})
 			if p.quits > 0 {
@@ -92,6 +101,9 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch message["type"] {
 		case "input_audio_buffer.append":
+			if p.dead.Load() && opened <= p.deadUpTo.Load() {
+				return
+			}
 			raw, _ := base64.StdEncoding.DecodeString(message["audio"].(string))
 			for ; len(raw) >= 2560; raw = raw[2560:] {
 				if raw[0] != 0 && raw[0] == p.late {
@@ -437,5 +449,76 @@ func TestAKeptConnectionIsClosedAfterAWhile(t *testing.T) {
 	}
 	if left := len(client.(qwenClient).keeper.idle); left != 0 {
 		t.Errorf("%d conversations still remembered", left)
+	}
+}
+
+// The network between the agent and Qwen fails while nobody speaks: every kept
+// connection is gone and nobody knows yet. The app sends its sentence again
+// only once, so that second try must not get another dead one.
+func TestTheSecondTryGetsANewConnection(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	provider := &hearingProvider{answer: 300 * time.Millisecond}
+	client := keepingClient(t, provider)
+	var both sync.WaitGroup
+	for n := 1; n <= 2; n++ {
+		both.Add(1)
+		go func() {
+			defer both.Done()
+			expect(t, "before", say(ctx, client, "c", "en", byte(n), 5), fmt.Sprintf("en %d", n))
+		}()
+	}
+	both.Wait()
+	if dials := provider.dials.Load(); dials != 2 {
+		t.Fatalf("%d connections, want 2", dials)
+	}
+	provider.deadUpTo.Store(2)
+	provider.dead.Store(true)
+	if first := say(ctx, client, "c", "en", 3, 5); first.err == "" {
+		t.Error("the dead connection was not used")
+	}
+	expect(t, "second try", say(ctx, client, "c", "en", 3, 5), "en 3")
+}
+
+// slowSink is an app on a slow network: it takes a while to accept an event.
+type slowSink struct {
+	mu    sync.Mutex
+	kinds []string
+}
+
+func (s *slowSink) Emit(e Event) {
+	if e.Type == "source_final" {
+		time.Sleep(2500 * time.Millisecond)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.kinds = append(s.kinds, e.Type)
+}
+
+// The app saves a sentence when it hears "turn_completed" and hangs up at
+// "finished". However slowly it listens, that order must hold.
+func TestASlowAppStillHearsEverythingBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := keepingClient(t, &hearingProvider{})
+	sink := &slowSink{}
+	session, err := client.Start(ctx, StartRequest{SessionID: "c", TargetLanguage: "en"}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	for range 5 {
+		_ = session.SendAudio(ctx, frame(1))
+	}
+	if err := session.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(6 * time.Second)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if got := strings.Join(sink.kinds, " "); got != "translation_final source_final turn_completed finished" {
+		t.Errorf("the app heard: %s", got)
 	}
 }
