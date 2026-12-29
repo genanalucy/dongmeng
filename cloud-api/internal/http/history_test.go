@@ -433,26 +433,74 @@ func TestHistoryProjectOperationsRejectMalformedShapes(t *testing.T) {
 	}
 }
 
-// Clients stop sending what gets a 400, so a stalled upload must not get one.
+// Clients stop sending what gets a 400, so an upload that stalls, or that
+// trickles in without end, must not get one.
 func TestHistoryPushThatStallsIsNotABadRequest(t *testing.T) {
+	idle, limit := historyPushIdle, historyPushLimit
+	defer func() { historyPushIdle, historyPushLimit = idle, limit }()
+	historyPushIdle, historyPushLimit = 100*time.Millisecond, 400*time.Millisecond
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api{historyCipher: &historycrypto.Cipher{}}.historyPush(w, r)
 	}))
 	server.Config.ReadTimeout = 100 * time.Millisecond
 	server.Start()
 	defer server.Close()
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	for name, trickles := range map[string]bool{"stalls": false, "trickles": true} {
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Write([]byte("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n{\"operations\":["))
+		if trickles {
+			go func() {
+				for range 200 {
+					if _, err := conn.Write([]byte(" ")); err != nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+		}
+		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("%s = %d", name, response.StatusCode)
+		}
+	}
+}
+
+// A hundred sentences over a throttled mobile link take longer than any other
+// request may. The phone would send the same batch again, forever.
+func TestHistoryPushKeepsASlowUpload(t *testing.T) {
+	store := &historyContractStore{adminContractStore: &adminContractStore{enabled: true}, sessions: map[uuid.UUID]domain.HistorySession{}, turns: map[uuid.UUID]domain.EncryptedTurn{}, projects: map[uuid.UUID]domain.HistoryProject{}}
+	router, issuer, now := historyRouter(t, store)
+	server := httptest.NewUnstartedServer(router)
+	server.Config.ReadTimeout, server.Config.WriteTimeout = 150*time.Millisecond, 200*time.Millisecond
+	server.Start()
+	defer server.Close()
+	operations := make([]map[string]string, historySyncPageSize)
+	for i := range operations {
+		operations[i] = map[string]string{"operation_id": uuid.NewString(), "kind": "turn.upsert", "session_id": uuid.NewString(), "turn_id": uuid.NewString(), "payload": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 1200))}
+	}
+	body, _ := json.Marshal(map[string]any{"operations": operations})
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/history/sync/push", slowReader{bytes.NewReader(body), 40 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	_, _ = conn.Write([]byte("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"operations\":["))
-	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	request.ContentLength = int64(len(body))
+	request.Header.Set("Authorization", "Bearer "+historyToken(t, issuer, uuid.New(), now))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := server.Client().Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusRequestTimeout {
-		t.Fatalf("status = %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK || len(store.applied) != historySyncPageSize {
+		t.Fatalf("slow push = %d, %d applied", response.StatusCode, len(store.applied))
 	}
 }

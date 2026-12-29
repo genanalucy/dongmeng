@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dngmeng/cloud-api/internal/domain"
 	"github.com/go-chi/chi/v5"
@@ -15,6 +17,37 @@ import (
 )
 
 const historySyncPageSize = 100
+
+// These are variables for the tests only.
+var (
+	// historyPushIdle ends an upload that makes no progress.
+	historyPushIdle = 10 * time.Second
+	// historyPushLimit ends one that never gets done: 1 MiB at 9 KB/s.
+	historyPushLimit = 2 * time.Minute
+)
+
+// historyPushAnswer is how long the answer may take after the upload.
+const historyPushAnswer = 15 * time.Second
+
+// historyPushBody replaces the server's fixed timeouts, which a hundred
+// sentences do not make over a throttled mobile link: the phone would send the
+// same batch again and again. An upload may take as long as it keeps arriving.
+type historyPushBody struct {
+	io.ReadCloser
+	controller *http.ResponseController
+	end        time.Time
+}
+
+func (b historyPushBody) Read(out []byte) (int, error) {
+	now := time.Now()
+	if now.After(b.end) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	// Writers without deadlines (tests) report ErrNotSupported.
+	_ = b.controller.SetReadDeadline(now.Add(historyPushIdle))
+	_ = b.controller.SetWriteDeadline(now.Add(historyPushIdle + historyPushAnswer))
+	return b.ReadCloser.Read(out)
+}
 
 type historyOperationRequest struct {
 	OperationID string `json:"operation_id"`
@@ -43,6 +76,7 @@ func (a api) historyPush(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Operations []historyOperationRequest `json:"operations"`
 	}
+	r.Body = historyPushBody{r.Body, http.NewResponseController(w), time.Now().Add(historyPushLimit)}
 	err := decode(w, r, &request)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		// A stalled network, not a bad request: clients drop what is refused.
