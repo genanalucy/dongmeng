@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -210,6 +211,121 @@ func TestAppleJWKSCachesAndRefetchesOnRotation(t *testing.T) {
 	clock = clock.Add(2 * time.Minute)
 	if key, err := source.Key(ctx, "k2"); err != nil || key.N.Cmp(second.N) != 0 || hits.Load() != 2 {
 		t.Fatalf("rotated key: hits=%d err=%v", hits.Load(), err)
+	}
+}
+
+// Apple stops answering once the keys are an hour old. Everybody signs in with
+// a key that is already known, so nobody should wait for Apple to time out, and
+// certainly not one after the other.
+func TestAppleJWKSDoesNotQueueSignInsBehindASilentApple(t *testing.T) {
+	key := appleTestKey(t)
+	var silent atomic.Bool
+	var hits atomic.Int32
+	stop := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if silent.Load() {
+			select {
+			case <-stop:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_, _ = w.Write([]byte(jwksDocument(map[string]*rsa.PublicKey{"k1": &key.PublicKey})))
+	}))
+	defer server.Close()
+	defer close(stop)
+
+	var elapsed atomic.Int64
+	client := server.Client()
+	client.Timeout = time.Second
+	source := &AppleJWKS{URL: server.URL, Client: client, Patience: 200 * time.Millisecond,
+		Now: func() time.Time { return appleTestNow.Add(time.Duration(elapsed.Load())) }}
+	if _, err := source.Key(context.Background(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	silent.Store(true)
+	elapsed.Store(int64(2 * time.Hour))
+
+	start := time.Now()
+	var group sync.WaitGroup
+	for range 10 {
+		group.Go(func() {
+			if got, err := source.Key(context.Background(), "k1"); err != nil || got.N.Cmp(key.N) != 0 {
+				t.Errorf("known key: %v", err)
+			}
+		})
+	}
+	group.Wait()
+	if waited := time.Since(start); waited > 900*time.Millisecond {
+		t.Fatalf("10 sign-ins waited %v for a silent Apple", waited)
+	}
+	if asked := hits.Load(); asked != 2 {
+		t.Fatalf("asked Apple %d times, want 2", asked)
+	}
+}
+
+// Whoever happens to start the refresh may hang up. The others still get it.
+func TestAppleJWKSFetchOutlivesTheSignInThatStartedIt(t *testing.T) {
+	key := appleTestKey(t)
+	asked, answer := make(chan struct{}, 4), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		<-answer
+		_, _ = w.Write([]byte(jwksDocument(map[string]*rsa.PublicKey{"k1": &key.PublicKey})))
+	}))
+	defer server.Close()
+	source := &AppleJWKS{URL: server.URL, Client: server.Client()}
+
+	leaving, hangUp := context.WithCancel(context.Background())
+	gone := make(chan error, 1)
+	go func() { _, err := source.Key(leaving, "k1"); gone <- err }()
+	<-asked
+	stayed := make(chan error, 1)
+	go func() { _, err := source.Key(context.Background(), "k1"); stayed <- err }()
+	hangUp()
+	if err := <-gone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the one who hung up: %v", err)
+	}
+	close(answer)
+	if err := <-stayed; err != nil {
+		t.Fatalf("the one who stayed: %v", err)
+	}
+	if len(asked) != 0 {
+		t.Fatal("Apple was asked twice")
+	}
+}
+
+// After Apple failed, the next sign-ins do not ask again at once, but a short
+// hiccup does not keep people out for long either.
+func TestAppleJWKSPausesBrieflyAfterAFailure(t *testing.T) {
+	key := appleTestKey(t)
+	var broken atomic.Bool
+	var hits atomic.Int32
+	broken.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if broken.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(jwksDocument(map[string]*rsa.PublicKey{"k1": &key.PublicKey})))
+	}))
+	defer server.Close()
+	clock := appleTestNow
+	source := &AppleJWKS{URL: server.URL, Client: server.Client(), Now: func() time.Time { return clock }}
+	for range 5 {
+		if _, err := source.Key(context.Background(), "k1"); err == nil {
+			t.Fatal("no key can be known yet")
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("asked a broken Apple %d times, want 1", hits.Load())
+	}
+	broken.Store(false)
+	clock = clock.Add(appleKeysRetry)
+	if _, err := source.Key(context.Background(), "k1"); err != nil {
+		t.Fatalf("after Apple is back: %v", err)
 	}
 }
 

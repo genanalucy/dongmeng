@@ -33,6 +33,11 @@ const (
 	appleClockLeeway  = time.Minute
 	appleKeysTTL      = time.Hour
 	appleKeysMinFetch = time.Minute
+	// appleKeysRetry is the pause after a failed fetch. applePatience is how
+	// long a sign-in waits for a refresh when its key is already known.
+	appleKeysRetry    = 5 * time.Second
+	appleKeysTimeout  = 10 * time.Second
+	applePatience     = 2 * time.Second
 	appleKeysMaxBytes = 64 << 10
 )
 
@@ -152,51 +157,116 @@ func (v AppleVerifier) audienceAllowed(audience jwt.ClaimStrings) bool {
 
 // AppleJWKS fetches and caches Apple's published keys. An unknown key ID
 // triggers at most one refetch per minute, so key rotation is picked up
-// without letting forged kids hammer Apple.
+// without letting forged kids hammer Apple. Only one fetch runs at a time and
+// everybody who needs it shares it.
 type AppleJWKS struct {
-	URL    string
-	Client *http.Client
-	Now    func() time.Time
+	URL      string
+	Client   *http.Client
+	Now      func() time.Time
+	Patience time.Duration // 0 means applePatience
 
 	mu        sync.Mutex
 	keys      map[string]*rsa.PublicKey
 	fetchedAt time.Time
+	failedAt  time.Time
+	failure   error
+	fetching  chan struct{} // closed when the running fetch is over
 }
 
 func NewAppleJWKS(client *http.Client) *AppleJWKS {
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{Timeout: appleKeysTimeout}
 	}
 	return &AppleJWKS{URL: AppleKeysURL, Client: client}
 }
 
 func (s *AppleJWKS) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	key, done, err := s.lookup(kid)
+	if done == nil {
+		return key, err
+	}
+	// Serve a stale but known key rather than keeping every login waiting
+	// while Apple's endpoint is briefly unavailable.
+	var enough <-chan time.Time
+	if key != nil {
+		patience := s.Patience
+		if patience == 0 {
+			patience = applePatience
+		}
+		timer := time.NewTimer(patience)
+		defer timer.Stop()
+		enough = timer.C
+	}
+	select {
+	case <-done:
+		return s.known(kid)
+	case <-enough:
+		return key, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// lookup answers from the cache. When the cache is not enough, done is closed
+// once the fetch it started or joined is over; key is then the stale key, if any.
+func (s *AppleJWKS) lookup(kid string) (key *rsa.PublicKey, done <-chan struct{}, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	if s.Now != nil {
-		now = s.Now()
-	}
+	now := s.now()
+	key = s.keys[kid]
 	fresh := s.keys != nil && now.Sub(s.fetchedAt) < appleKeysTTL
-	if key, ok := s.keys[kid]; ok && fresh {
-		return key, nil
+	if key != nil && fresh {
+		return key, nil, nil
 	}
-	if !fresh || now.Sub(s.fetchedAt) >= appleKeysMinFetch {
-		keys, err := s.fetch(ctx)
-		if err != nil {
-			if key, ok := s.keys[kid]; ok {
-				// Serve a stale but known key rather than failing every login
-				// while Apple's endpoint is briefly unavailable.
-				return key, nil
-			}
-			return nil, err
+	if s.fetching == nil {
+		if fresh && now.Sub(s.fetchedAt) < appleKeysMinFetch {
+			return nil, nil, ErrAppleKeyNotFound
 		}
-		s.keys, s.fetchedAt = keys, now
+		if s.failure != nil && now.Sub(s.failedAt) < appleKeysRetry {
+			if key != nil {
+				return key, nil, nil
+			}
+			return nil, nil, s.failure
+		}
+		s.fetching = make(chan struct{})
+		go s.refresh(s.fetching)
 	}
+	return key, s.fetching, nil
+}
+
+func (s *AppleJWKS) known(kid string) (*rsa.PublicKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if key, ok := s.keys[kid]; ok {
 		return key, nil
 	}
+	if s.failure != nil {
+		return nil, s.failure
+	}
 	return nil, ErrAppleKeyNotFound
+}
+
+// refresh belongs to nobody's request: whoever started it may hang up.
+func (s *AppleJWKS) refresh(done chan struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), appleKeysTimeout)
+	defer cancel()
+	keys, err := s.fetch(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.failure, s.failedAt = err, s.now()
+	} else {
+		s.keys, s.fetchedAt, s.failure = keys, s.now(), nil
+	}
+	s.fetching = nil
+	close(done)
+}
+
+func (s *AppleJWKS) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 func (s *AppleJWKS) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
