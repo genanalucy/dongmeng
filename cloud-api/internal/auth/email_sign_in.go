@@ -55,7 +55,7 @@ func (s EmailSignInService) Issue(email domain.Email, clientIP netip.Addr, now t
 	now = now.UTC()
 	return code, domain.CreateEmailSignInCodeParams{
 		Email: email.String(), CodeHash: hash, CodeSalt: salt, ExpiresAt: now.Add(domain.EmailSignInCodeTTL),
-		EmailRateLimitKey: s.limitKey("email:" + email.String()), IPRateLimitKey: s.limitKey("ip:" + clientIP.String()), Now: now,
+		EmailRateLimitKey: s.limitKey("email:" + email.String()), IPRateLimitKey: s.limitKey("ip:" + domain.ClientNetwork(clientIP)), Now: now,
 	}, nil
 }
 

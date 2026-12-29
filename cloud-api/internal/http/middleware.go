@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/dngmeng/cloud-api/internal/domain"
 )
 
 const (
@@ -270,21 +271,7 @@ func (l *Limiter) key(r *http.Request) (string, time.Duration) {
 // in one shared bucket; trustedClientIP only honours a single
 // X-Forwarded-For value when the direct peer is loopback.
 func limiterKey(r *http.Request) string {
-	return clientNetwork(trustedClientIP(r))
-}
-
-// clientNetwork is what counts as one client: an IPv4 address, or the /64 that
-// one home or phone gets of IPv6 addresses.
-func clientNetwork(ip netip.Addr) string {
-	if !ip.IsValid() {
-		return "unknown"
-	}
-	if ip.Is6() {
-		if prefix, err := ip.Prefix(64); err == nil {
-			return prefix.String()
-		}
-	}
-	return ip.String()
+	return domain.ClientNetwork(trustedClientIP(r))
 }
 
 func clientIP(remoteAddress string) string {

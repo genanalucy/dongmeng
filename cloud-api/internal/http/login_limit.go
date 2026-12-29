@@ -15,7 +15,7 @@ func (a api) loginAttempt(r *http.Request, account string) domain.LoginAttempt {
 		return registrationRateLimitKey(a.loginLimitKey, "login:"+value)
 	}
 	ip := trustedClientIP(r)
-	network := clientNetwork(ip)
+	network := domain.ClientNetwork(ip)
 	attempt := domain.LoginAttempt{AccountAndIP: key("account-ip:" + account + "\x00" + network), Account: key("account:" + account)}
 	// Loopback means the proxy did not name the client. Counting it would put
 	// every user in one bucket.

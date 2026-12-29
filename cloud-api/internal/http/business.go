@@ -354,7 +354,7 @@ func (a api) captchaIssue(w http.ResponseWriter, r *http.Request) {
 	}
 	// The issue window is charged in its own committed transaction before any
 	// challenge material is produced, so internal failures cannot dodge it.
-	if err := a.store.ChargeCaptchaIssueWindow(r.Context(), registrationRateLimitKey(a.captcha.RateLimitKeySecret, "captcha:issue:"+clientIP.String()), a.now().UTC()); err != nil {
+	if err := a.store.ChargeCaptchaIssueWindow(r.Context(), registrationRateLimitKey(a.captcha.RateLimitKeySecret, "captcha:issue:"+domain.ClientNetwork(clientIP)), a.now().UTC()); err != nil {
 		if errors.Is(err, domain.ErrRateLimited) {
 			writeRateLimited(w, r, err)
 			return
@@ -449,7 +449,7 @@ func (a api) register(w http.ResponseWriter, r *http.Request) {
 	// registration window first (charged for every validly formatted request
 	// regardless of the registration outcome), then the one-time captcha
 	// reservation, and only afterwards the expensive Argon2id password hash.
-	if err := a.store.ChargeCaptchaRegisterWindow(r.Context(), registrationRateLimitKey(a.captcha.RateLimitKeySecret, "captcha:register:"+clientIP.String()), now); err != nil {
+	if err := a.store.ChargeCaptchaRegisterWindow(r.Context(), registrationRateLimitKey(a.captcha.RateLimitKeySecret, "captcha:register:"+domain.ClientNetwork(clientIP)), now); err != nil {
 		if errors.Is(err, domain.ErrRateLimited) {
 			writeRateLimited(w, r, err)
 			return
@@ -582,7 +582,7 @@ func (a api) requestRegistrationVerification(ctx context.Context, service *auth.
 	configured.WriteVerification = func(ctx context.Context, draft auth.RegistrationVerificationDraft) (uuid.UUID, error) {
 		verification, err := a.store.RequestRegistrationVerification(ctx, domain.CreateRegistrationVerificationParams{
 			Username: draft.Username, Email: draft.Email, PasswordHash: draft.PasswordHash, CodeHash: draft.CodeHash, CodeSalt: draft.Salt,
-			EmailRateLimitKey: registrationRateLimitKey(configured.RateLimitKeySecret, "email:"+draft.Email), IPRateLimitKey: registrationRateLimitKey(configured.RateLimitKeySecret, "ip:"+request.ClientIP.String()),
+			EmailRateLimitKey: registrationRateLimitKey(configured.RateLimitKeySecret, "email:"+draft.Email), IPRateLimitKey: registrationRateLimitKey(configured.RateLimitKeySecret, "ip:"+domain.ClientNetwork(request.ClientIP)),
 			Now: a.now().UTC(), ExpiresAt: draft.ExpiresAt,
 		})
 		return verification.ReservationID, err
