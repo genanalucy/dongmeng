@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,13 @@ import (
 
 	"translator-agent/internal/ast"
 )
+
+// The first log line loads the time zone, which takes Windows up to two seconds
+// on a busy machine. Load it before a test starts to count the time.
+func TestMain(m *testing.M) {
+	_ = time.Now().Format(time.RFC3339)
+	os.Exit(m.Run())
+}
 
 func shorten(t *testing.T, value *time.Duration, to time.Duration) {
 	t.Helper()
