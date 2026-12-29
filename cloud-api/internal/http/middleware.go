@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -269,10 +270,21 @@ func (l *Limiter) key(r *http.Request) (string, time.Duration) {
 // in one shared bucket; trustedClientIP only honours a single
 // X-Forwarded-For value when the direct peer is loopback.
 func limiterKey(r *http.Request) string {
-	if ip := trustedClientIP(r); ip.IsValid() {
-		return ip.String()
+	return clientNetwork(trustedClientIP(r))
+}
+
+// clientNetwork is what counts as one client: an IPv4 address, or the /64 that
+// one home or phone gets of IPv6 addresses.
+func clientNetwork(ip netip.Addr) string {
+	if !ip.IsValid() {
+		return "unknown"
 	}
-	return "unknown"
+	if ip.Is6() {
+		if prefix, err := ip.Prefix(64); err == nil {
+			return prefix.String()
+		}
+	}
+	return ip.String()
 }
 
 func clientIP(remoteAddress string) string {
@@ -323,16 +335,18 @@ func (l *Limiter) makeRoom(now time.Time) bool {
 	if len(l.visitors) < maxVisitors {
 		return true
 	}
-	// Sweep at most once per minute under high-cardinality traffic. Unknown
+	// Sweep at most once a second under high-cardinality traffic. Unknown
 	// peers are rejected while the bounded table is full instead of forcing an
-	// O(n) scan or evicting active visitors for every request.
-	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Minute {
+	// O(n) scan for every request. Whoever has the full allowance again can be
+	// forgotten without any difference to them; that takes seconds, so the
+	// table only stays full when thousands really are active at once.
+	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Second {
 		return false
 	}
 	l.lastSweep = now
 	cutoff := now.Add(-visitorTTL)
 	for key, current := range l.visitors {
-		if current.lastSeen.Before(cutoff) {
+		if current.lastSeen.Before(cutoff) || current.tokens+now.Sub(current.lastSeen).Seconds()*l.rate >= l.burst {
 			delete(l.visitors, key)
 		}
 	}
