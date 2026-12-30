@@ -155,6 +155,32 @@ func TestPostgresTwoDeviceSessionGovernance(t *testing.T) {
 		}
 	})
 
+	t.Run("a device that connects again replaces itself, not the other one", func(t *testing.T) {
+		user, _ := registerUser(t)
+		create := func(install string, after time.Duration) uuid.UUID {
+			grant, err := service.CreateTranslationSession(ctx, user.ID, install, now.Add(after))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.Exec(ctx, `INSERT INTO translation_session_audio(session_id,connection_id,audio_seconds,updated_at) VALUES($1,$2,3,$3)`, grant.Session.ID, uuid.New(), now); err != nil {
+				t.Fatal(err)
+			}
+			return grant.Session.ID
+		}
+		ended := func(id uuid.UUID) (ended bool) {
+			if err := raw.QueryRow(ctx, `SELECT ended_at IS NOT NULL FROM translation_sessions WHERE id=$1`, id).Scan(&ended); err != nil {
+				t.Fatal(err)
+			}
+			return ended
+		}
+		other := create("gov-steady", 0)
+		cut := create("gov-tunnel", 10*time.Millisecond)
+		again := create("gov-tunnel", 20*time.Millisecond)
+		if ended(other) || !ended(cut) || ended(again) {
+			t.Fatalf("ended: other %v, cut %v, again %v", ended(other), ended(cut), ended(again))
+		}
+	})
+
 	t.Run("third creation replaces exactly the oldest", func(t *testing.T) {
 		user, _ := registerUser(t)
 		// The governance order is (created_at, id), and created_at is the

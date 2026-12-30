@@ -62,7 +62,8 @@ type TranslationSessionStore interface {
 // sessions whose expiry is <= authorizedAt, count only non-ended/non-revoked
 // sessions, re-check entitlement ownership and activity together with the
 // owner still being enabled at insert time, end the oldest active sessions in
-// the stable (created_at, id) order with the replaced_by_device termination
+// the stable (created_at, id) order, the requesting device's own ones first,
+// with the replaced_by_device termination
 // reason whenever maxConcurrent would be exceeded, and create the new session.
 // Creation therefore succeeds within the limit instead of failing with
 // domain.ErrConflict, and must serialize with user disablement and entitlement

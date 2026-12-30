@@ -457,8 +457,8 @@ func lockUserSessionArbitration(ctx context.Context, t pgx.Tx, user uuid.UUID) e
 // createSessionWithLimit atomically governs the per-user active-session count.
 // Under the per-user transaction advisory lock it upserts the device, counts
 // the user's still-active sessions (expiry past `now` is ignored), ends the
-// oldest ones in the stable (created_at, id) order (the requesting
-// device's own grants that never carried audio first) with the device-replacement
+// oldest ones in the stable (created_at, id) order (the requesting device's own
+// first, and among them grants that never carried audio) with the device-replacement
 // termination reason whenever the limit would be exceeded, and inserts the new
 // session behind an ownership-and-activity re-check of both its entitlement
 // and the owner still being enabled. A failure anywhere rolls the whole
@@ -485,8 +485,10 @@ func (p *Postgres) createSessionWithLimit(ctx context.Context, s domain.Translat
 		if replace := active - limit + 1; replace > 0 {
 			// When the answer to a creation is lost, the device asks again and
 			// the first grant is never used. That one goes before the session
-			// the same device is still speaking in.
-			tag, err := t.Exec(ctx, `UPDATE translation_sessions SET ended_at=GREATEST($3::timestamptz,created_at), termination_reason=$4 WHERE id IN (SELECT s.id FROM translation_sessions s WHERE s.user_id=$1 AND s.expires_at>$2 AND s.ended_at IS NULL AND s.revoked_at IS NULL ORDER BY (s.install_id=$6 AND NOT EXISTS(SELECT 1 FROM translation_session_audio a WHERE a.session_id=s.id)) DESC,s.created_at,s.id LIMIT $5)`, s.UserID, now.UTC(), now.UTC(), string(domain.TerminationReplacedByDevice), replace, s.InstallID)
+			// the same device is still speaking in. After that its own session
+			// goes: a phone that connects again after a break must not end the
+			// translation on the user's other phone.
+			tag, err := t.Exec(ctx, `UPDATE translation_sessions SET ended_at=GREATEST($3::timestamptz,created_at), termination_reason=$4 WHERE id IN (SELECT s.id FROM translation_sessions s WHERE s.user_id=$1 AND s.expires_at>$2 AND s.ended_at IS NULL AND s.revoked_at IS NULL ORDER BY (s.install_id=$6 AND NOT EXISTS(SELECT 1 FROM translation_session_audio a WHERE a.session_id=s.id)) DESC,(s.install_id=$6) DESC,s.created_at,s.id LIMIT $5)`, s.UserID, now.UTC(), now.UTC(), string(domain.TerminationReplacedByDevice), replace, s.InstallID)
 			if err != nil {
 				return storeErr(err)
 			}
