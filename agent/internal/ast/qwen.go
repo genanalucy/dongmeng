@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -70,6 +71,11 @@ var (
 	qwenPingWait  = 20 * time.Second
 	// A dial that fails sooner than this is made once more.
 	qwenRedialWithin = 3 * time.Second
+	// After the last audio Qwen may be silent this long. While it still
+	// translates it gets more: after a network break the app sends up to 90
+	// seconds of speech at once.
+	qwenFinishQuiet = 20 * time.Second
+	qwenFinishLimit = time.Minute
 )
 
 const qwenRedialPause = 200 * time.Millisecond
@@ -238,6 +244,8 @@ type qwenSession struct {
 	writeMu         sync.Mutex
 	timerMu         sync.Mutex
 	finishTimer     *time.Timer
+	finishBy        time.Time    // guarded by timerMu, like the timers
+	lastHeard       atomic.Int64 // when Qwen last sent something, or it was passed on
 	lifetimeTimer   *time.Timer
 	source          map[string]string
 	translation     map[string]string
@@ -323,7 +331,8 @@ func (s *qwenSession) Finish(ctx context.Context) error {
 		select {
 		case <-s.done:
 		default:
-			s.finishTimer = time.AfterFunc(20*time.Second, func() {
+			s.finishBy = time.Now().Add(qwenFinishLimit)
+			s.finishTimer = time.AfterFunc(qwenFinishQuiet, func() {
 				s.terminal(Event{Type: "error", Code: "QWEN_FINISH_TIMEOUT", Message: "translation session did not finish in time"})
 			})
 		}
@@ -331,6 +340,17 @@ func (s *qwenSession) Finish(ctx context.Context) error {
 	})
 	return s.finishErr
 }
+
+// heard notes a sign of life, and gives a connection that is finishing more time.
+func (s *qwenSession) heard() {
+	s.lastHeard.Store(time.Now().UnixNano())
+	s.timerMu.Lock()
+	defer s.timerMu.Unlock()
+	if s.finishTimer != nil && !s.closed() {
+		s.finishTimer.Reset(max(0, min(qwenFinishQuiet, time.Until(s.finishBy))))
+	}
+}
+
 func (s *qwenSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
@@ -390,16 +410,22 @@ func (e qwenEvent) replyID() string {
 func (s *qwenSession) watch() {
 	every := time.NewTicker(qwenPingEvery)
 	defer every.Stop()
-	for answered := false; ; answered = true {
+	for answered := false; ; {
 		select {
 		case <-s.done:
 			return
 		case <-every.C:
 		}
+		asked := time.Now()
 		ctx, cancel := context.WithTimeout(s.ctx, qwenPingWait)
 		err := s.conn.Ping(ctx)
 		cancel()
 		if err == nil {
+			answered = true
+			continue
+		}
+		// The answer waits behind the speech that Qwen sent before it.
+		if s.ctx.Err() == nil && s.lastHeard.Load() > asked.UnixNano() {
 			continue
 		}
 		// A hang-up fails the ping too, and readLoop knows the reason for it.
@@ -428,6 +454,7 @@ func (s *qwenSession) readLoop() {
 			}
 			return
 		}
+		s.heard()
 		if e.Code != "" || e.Type == "error" || e.Type == "conversation.item.input_audio_transcription.failed" {
 			failure := e.failure()
 			if qwenHeardNoSpeech(failure.Message) && s.quitWithoutSpeech() {
@@ -503,6 +530,7 @@ func (s *qwenSession) readLoop() {
 		for _, completed := range completions.consume(e) {
 			s.deliver(completed)
 		}
+		s.heard()
 		s.handled()
 	}
 }

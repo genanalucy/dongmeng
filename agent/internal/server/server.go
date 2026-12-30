@@ -149,7 +149,7 @@ func New(opts Options) *Server {
 		languages: languages, drain: newDrainState(), seats: newSeats(opts.MaxActive),
 		timers: timers{
 			queueWait: queueWait, pingEvery: clientPingEvery, pingWait: clientPingWait,
-			hangUpAfter: hangUpAfter, windUp: connectionWindUp,
+			writeWait: clientWriteWait, hangUpAfter: hangUpAfter, windUp: connectionWindUp,
 		},
 	}
 }
@@ -430,7 +430,7 @@ func connectionRegistryKey(claims sessionauth.Claims) string {
 // timers is the copy a server took when it was made: a test that changes the
 // variables below must not reach the connections of an earlier test.
 type timers struct {
-	queueWait, pingEvery, pingWait, hangUpAfter, windUp time.Duration
+	queueWait, pingEvery, pingWait, writeWait, hangUpAfter, windUp time.Duration
 }
 
 // These are variables for the tests only. New copies them.
@@ -445,6 +445,9 @@ var (
 	// The provider connection is cut after an hour. Finish the sentence and
 	// let the app connect again before that.
 	connectionWindUp = 59 * time.Minute
+	// A phone in a lift takes nothing for some seconds. What waits for it is
+	// not lost: the connection is given up only after this long.
+	clientWriteWait = 10 * time.Second
 )
 
 func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, sessionToken string) {
@@ -457,15 +460,22 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	// event so a cancelled provider or audio worker cannot overwrite the safe
 	// termination code the client must act on.
 	var governanceTerminal atomic.Bool
-	// writeMu serializes every socket write: the background writer and a
-	// synchronous governance terminal write must never overlap. Each write is
-	// bounded by connectionDrainBudget so a wedged or dead socket cannot stall
-	// teardown past the five-second governance deadline.
-	var writeMu sync.Mutex
-	writeMessage := func(message outgoingMessage) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		writeCtx, writeCancel := context.WithTimeout(context.Background(), connectionDrainBudget)
+	// writing serializes every socket write: the background writer and a
+	// synchronous governance terminal write must never overlap. The terminal
+	// write waits at most connectionDrainBudget for its turn and as long for
+	// the socket, so a wedged or dead one cannot stall teardown past the
+	// five-second governance deadline; teardown aborts a write under way.
+	writing := make(chan struct{}, 1)
+	writeMessage := func(message outgoingMessage, within time.Duration) error {
+		turn := time.NewTimer(within)
+		defer turn.Stop()
+		select {
+		case writing <- struct{}{}:
+		case <-turn.C:
+			return context.DeadlineExceeded
+		}
+		defer func() { <-writing }()
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), within)
 		defer writeCancel()
 		if message.event != nil {
 			return wsjson.Write(writeCtx, conn, *message.event)
@@ -485,7 +495,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				close(message.flushed)
 				continue
 			}
-			if err := writeMessage(message); err != nil {
+			if err := writeMessage(message, s.timers.writeWait); err != nil {
 				cancel()
 				return
 			}
@@ -537,7 +547,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	terminate := func(sessionID, direction, event, code, message string) {
 		if governanceTerminal.CompareAndSwap(false, true) {
 			s.logError(sessionID, direction, event, code, "")
-			_ = writeMessage(outgoingMessage{event: &browserEvent{Type: "error", Code: code, Message: message}})
+			_ = writeMessage(outgoingMessage{event: &browserEvent{Type: "error", Code: code, Message: message}}, connectionDrainBudget)
 			cancel()
 		}
 	}
@@ -853,6 +863,11 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			err := conn.Ping(pingCtx)
 			pingCancel()
 			if err != nil && ctx.Err() == nil && lastHeard.Load() > asked.UnixNano() {
+				continue
+			}
+			// The ping could not even be sent behind a message that the phone
+			// does not take yet. That message has its own limit.
+			if err != nil && ctx.Err() == nil && len(writing) > 0 && time.Since(asked) < s.timers.pingWait {
 				continue
 			}
 			if err != nil {
