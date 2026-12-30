@@ -480,6 +480,21 @@ func (t RefreshToken) Valid() bool {
 	return t.ID != uuid.Nil && t.UserID != uuid.Nil && t.FamilyID != uuid.Nil && len(t.TokenHash) == 32 && !t.ExpiresAt.IsZero()
 }
 
+// A sign-in lasts this long without being used; every refresh starts the time
+// again. Administrators keep the shorter one.
+const (
+	RefreshTTL      = 90 * 24 * time.Hour
+	AdminRefreshTTL = 30 * 24 * time.Hour
+)
+
+// RefreshTTLFor returns how long a new sign-in of this role lasts unused.
+func RefreshTTLFor(role string) time.Duration {
+	if Role(role).IsAdmin() {
+		return AdminRefreshTTL
+	}
+	return RefreshTTL
+}
+
 // RefreshRetryWindow is how long a rotated refresh token may be presented again
 // when its answer never arrived: the network dropped it, or the server failed
 // after committing the rotation. A day covers an app that was closed right after
@@ -767,7 +782,9 @@ type CreateArtifactParams struct {
 
 type RefreshTokenStore interface {
 	CreateRefreshToken(context.Context, CreateRefreshParams) (RefreshToken, error)
-	// RotateRefreshToken must atomically revoke the current token, create its
+	// RotateRefreshToken ends an administrator's replacement after
+	// AdminRefreshTTL at the latest, whatever expiry was asked for. It
+	// must atomically revoke the current token, create its
 	// replacement in the same family, and revoke the entire family when a
 	// previously revoked token hash is presented again. The one exception is a
 	// retry (RefreshToken.RetryableAt): it revokes the unused replacement and

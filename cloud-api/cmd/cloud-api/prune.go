@@ -8,7 +8,7 @@ import (
 	"github.com/dngmeng/cloud-api/internal/domain"
 )
 
-// Refresh tokens live 30 days. A family is pruned once its last token has
+// Refresh tokens live domain.RefreshTTL. A family is pruned once its last token has
 // been expired for refreshPruneGrace, so a just-expired family can still be
 // looked at for a while.
 const (

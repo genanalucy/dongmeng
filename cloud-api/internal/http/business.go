@@ -516,7 +516,7 @@ func (a api) writeRegistrationCreated(w http.ResponseWriter, r *http.Request, us
 		internalError(w, r, err)
 		return
 	}
-	refresh, err := (auth.RefreshManager{Store: a.store}).Issue(r.Context(), user.ID, 30*24*time.Hour, a.now())
+	refresh, err := (auth.RefreshManager{Store: a.store}).Issue(r.Context(), user.ID, domain.RefreshTTLFor(user.Role), a.now())
 	if err != nil {
 		domainError(w, r, err)
 		return
@@ -758,7 +758,7 @@ func (a api) issueTokensWith(w http.ResponseWriter, r *http.Request, u domain.Us
 		internalError(w, r, e)
 		return
 	}
-	refresh, e := (auth.RefreshManager{Store: a.store}).Issue(r.Context(), u.ID, 30*24*time.Hour, now)
+	refresh, e := (auth.RefreshManager{Store: a.store}).Issue(r.Context(), u.ID, domain.RefreshTTLFor(u.Role), now)
 	if e != nil {
 		domainError(w, r, e)
 		return
@@ -778,7 +778,7 @@ func (a api) refresh(w http.ResponseWriter, r *http.Request) {
 		inputError(w, r)
 		return
 	}
-	issue, e := (auth.RefreshManager{Store: a.store}).Rotate(r.Context(), x.RefreshToken, 30*24*time.Hour, a.now())
+	issue, e := (auth.RefreshManager{Store: a.store}).Rotate(r.Context(), x.RefreshToken, domain.RefreshTTL, a.now())
 	if e != nil {
 		credentialError(w, r, e)
 		return

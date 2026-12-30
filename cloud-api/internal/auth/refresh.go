@@ -98,7 +98,14 @@ func validRotation(old, next domain.RefreshToken, oldHash, newHash []byte, now, 
 	if !next.Valid() || next.UserID != old.UserID || next.FamilyID != old.FamilyID || !SecretHashEqual(next.TokenHash, newHash) {
 		return false
 	}
-	return next.RevokedAt == nil && next.ReplacedByID == nil && timesEqualAtStoragePrecision(next.ExpiresAt, expiresAt)
+	return next.RevokedAt == nil && next.ReplacedByID == nil && validReplacementExpiry(next.ExpiresAt, now, expiresAt)
+}
+
+// validReplacementExpiry accepts the expiry asked for, or exactly the
+// administrators' limit when that comes first.
+func validReplacementExpiry(actual, now, asked time.Time) bool {
+	limit := now.Add(domain.AdminRefreshTTL)
+	return timesEqualAtStoragePrecision(actual, asked) || limit.Before(asked) && timesEqualAtStoragePrecision(actual, limit)
 }
 
 func timesEqualAtStoragePrecision(actual, expected time.Time) bool {

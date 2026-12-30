@@ -271,6 +271,32 @@ func TestRefreshManagerRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
+// The store ends an administrator's sign-in sooner than asked. Only that exact
+// time is accepted, not any other shorter one.
+func TestRefreshManagerAcceptsOnlyTheAdministratorLimit(t *testing.T) {
+	now := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	for _, test := range []struct {
+		lasts time.Duration
+		valid bool
+	}{
+		{domain.RefreshTTL, true},
+		{domain.AdminRefreshTTL, true},
+		{domain.AdminRefreshTTL - time.Second, false},
+		{domain.AdminRefreshTTL + time.Second, false},
+		{domain.RefreshTTL + time.Second, false},
+	} {
+		store := refreshStoreOverride{refreshStoreStub: newRefreshStoreStub(), mutate: func(_, next *domain.RefreshToken) { next.ExpiresAt = now.Add(test.lasts) }}
+		manager := RefreshManager{Store: store}
+		issued, err := manager.Issue(context.Background(), uuid.New(), domain.RefreshTTL, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.Rotate(context.Background(), issued.Plaintext, domain.RefreshTTL, now); (err == nil) != test.valid {
+			t.Errorf("replacement lasting %s: error = %v, want valid %v", test.lasts, err, test.valid)
+		}
+	}
+}
+
 func TestRefreshManagerFailsClosedOnInvalidRotationResult(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -322,7 +322,8 @@ func (p *Postgres) RotateRefreshToken(ctx context.Context, oldHash, newHash []by
 		// A disabled account keeps its token: nothing rotates, and the caller
 		// learns why instead of being told to sign in again.
 		var disabled, deleted bool
-		if err := t.QueryRow(ctx, `SELECT disabled_at IS NOT NULL,deleted_at IS NOT NULL FROM users WHERE id=$1`, old.UserID).Scan(&disabled, &deleted); err != nil {
+		var role string
+		if err := t.QueryRow(ctx, `SELECT disabled_at IS NOT NULL,deleted_at IS NOT NULL,role FROM users WHERE id=$1`, old.UserID).Scan(&disabled, &deleted, &role); err != nil {
 			return storeErr(err)
 		}
 		if deleted {
@@ -330,6 +331,9 @@ func (p *Postgres) RotateRefreshToken(ctx context.Context, oldHash, newHash []by
 		}
 		if disabled {
 			return domain.ErrAccountDisabled
+		}
+		if limit := now.Add(domain.AdminRefreshTTL); domain.Role(role).IsAdmin() && expires.After(limit) {
+			expires = limit
 		}
 		// The replacement stays linked to the device that held the old token.
 		err = t.QueryRow(ctx, `INSERT INTO refresh_tokens(user_id,family_id,token_hash,expires_at,install_id) VALUES($1,$2,$3,$4,(SELECT install_id FROM refresh_tokens WHERE id=$5)) RETURNING id,user_id,family_id,token_hash,expires_at,revoked_at,replaced_by_id`, old.UserID, old.FamilyID, newHash, expires.UTC(), old.ID).Scan(&next.ID, &next.UserID, &next.FamilyID, &next.TokenHash, &next.ExpiresAt, &next.RevokedAt, &next.ReplacedByID)
