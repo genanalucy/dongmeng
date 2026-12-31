@@ -227,7 +227,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.runConnection(context.Background(), conn, sessionToken)
+	s.runConnection(context.Background(), conn, sessionToken, r.UserAgent())
 }
 
 type startMessage struct {
@@ -450,7 +450,7 @@ var (
 	clientWriteWait = 10 * time.Second
 )
 
-func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, sessionToken string) {
+func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, sessionToken, userAgent string) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
@@ -584,7 +584,9 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 		return
 	}
 	defer func() { s.seats.leave(device, time.Now(), translated) }()
-	s.logger.Info("agent event", "session", start.SessionID, "event", "seat_taken", "active", count, "limit", s.seats.limit)
+	client, version, system := clientInfo(userAgent)
+	s.logger.Info("agent event", "session", start.SessionID, "event", "seat_taken", "active", count, "limit", s.seats.limit,
+		"client", client, "app_version", version, "os", system)
 	// Cloud governance: consult the persisted session lifecycle before the
 	// provider starts, so an already ended, replaced, revoked, or otherwise
 	// terminated session never reaches the provider. An unreachable Cloud is
