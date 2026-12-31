@@ -62,7 +62,8 @@ type TranslationSessionStore interface {
 // sessions whose expiry is <= authorizedAt, count only non-ended/non-revoked
 // sessions, re-check entitlement ownership and activity together with the
 // owner still being enabled at insert time, end the oldest active sessions in
-// the stable (created_at, id) order with the replaced_by_device termination
+// the stable (created_at, id) order, the requesting device's own ones first,
+// with the replaced_by_device termination
 // reason whenever maxConcurrent would be exceeded, and create the new session.
 // Creation therefore succeeds within the limit instead of failing with
 // domain.ErrConflict, and must serialize with user disablement and entitlement
@@ -80,8 +81,13 @@ type ConcurrentTranslationSessionStore interface {
 // the resolved TerminationReason. Token consumers must consult this persisted
 // lifecycle; JWT validity alone does not make an ended, revoked, expired, or
 // otherwise terminated session usable.
+//
+// ExtendTranslationSession moves the expiry of a session (user, session, JTI)
+// to until, capped at the end of its entitlement. It must never revive a
+// session that is ended, revoked or already expired, and never shorten one.
 type TranslationSessionAuthorizationStore interface {
 	TranslationSessionState(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (domain.TranslationSessionAuthorization, error)
+	ExtendTranslationSession(ctx context.Context, user, session, jti uuid.UUID, until, now time.Time) error
 }
 
 type AuthorizationStore interface {
@@ -124,6 +130,12 @@ type AuthorizationService struct {
 	SessionAuthorization  TranslationSessionAuthorizationStore
 	NewID                 func() uuid.UUID
 	HashPasswordValue     func(string) (string, error)
+	// QuotaLimits turns monthly allowances on; Store must then also implement
+	// domain.QuotaStore.
+	QuotaLimits domain.QuotaLimits
+	// RunningQuota spares running translations most looks at the allowance;
+	// without it every check adds up the month.
+	RunningQuota *QuotaPace
 }
 
 type RegistrationResult struct {
@@ -219,6 +231,16 @@ func (s AuthorizationService) RevokeEntitlement(ctx context.Context, userID, ent
 }
 
 func (s AuthorizationService) CreateTranslationSession(ctx context.Context, userID uuid.UUID, installID string, now time.Time) (TranslationGrant, error) {
+	return s.CreateTranslationSessionWithLanguages(ctx, userID, installID, "", "", now)
+}
+
+// CreateTranslationSessionWithLanguages is CreateTranslationSession that also
+// stores the session's language pair in the same insert. The caller validates
+// the pair (domain.ParseSessionLanguages); both empty means none was given.
+func (s AuthorizationService) CreateTranslationSessionWithLanguages(ctx context.Context, userID uuid.UUID, installID, source, target string, now time.Time) (TranslationGrant, error) {
+	if (source == "") != (target == "") {
+		return TranslationGrant{}, fmt.Errorf("%w: half a session language pair", domain.ErrInvalid)
+	}
 	if s.Store == nil || userID == uuid.Nil || !validInstallID(installID) || now.IsZero() {
 		return TranslationGrant{}, fmt.Errorf("%w: invalid translation session arguments", domain.ErrInvalid)
 	}
@@ -229,6 +251,9 @@ func (s AuthorizationService) CreateTranslationSession(ctx context.Context, user
 	now = now.UTC()
 	entitlement, err := s.ActiveEntitlement(ctx, userID, now)
 	if err != nil {
+		return TranslationGrant{}, err
+	}
+	if _, err := s.checkQuota(ctx, userID, 0, now); err != nil {
 		return TranslationGrant{}, err
 	}
 	expiresAt := now.Add(ttl)
@@ -243,12 +268,14 @@ func (s AuthorizationService) CreateTranslationSession(ctx context.Context, user
 		return TranslationGrant{}, fmt.Errorf("%w: invalid generated session identifiers", domain.ErrInvalid)
 	}
 	session := domain.TranslationSession{
-		ID:            sessionID,
-		UserID:        userID,
-		EntitlementID: entitlement.ID,
-		InstallID:     installID,
-		JTI:           jti,
-		ExpiresAt:     expiresAt,
+		ID:             sessionID,
+		UserID:         userID,
+		EntitlementID:  entitlement.ID,
+		InstallID:      installID,
+		JTI:            jti,
+		ExpiresAt:      expiresAt,
+		SourceLanguage: source,
+		TargetLanguage: target,
 	}
 	token, err := s.Tokens.TranslationTokenForInstall(session.ID, session.EntitlementID, session.UserID, session.JTI, installID, expiresAt.Sub(now), now)
 	if err != nil {
@@ -260,12 +287,16 @@ func (s AuthorizationService) CreateTranslationSession(ctx context.Context, user
 	return TranslationGrant{Session: session, Token: token}, nil
 }
 
+// AuthorizeTranslationSession answers the Agent's periodic check of a running
+// connection. The session's expiry only has to outlast the gap between two
+// checks, so it moves along while the Agent keeps asking, and a session whose
+// Agent or phone vanished still frees its place within one TTL.
 func (s AuthorizationService) AuthorizeTranslationSession(ctx context.Context, token string, now time.Time) (Claims, error) {
 	store := s.translationSessionAuthorizationStore()
 	if store == nil || now.IsZero() {
 		return Claims{}, fmt.Errorf("%w: translation session authorization is not configured", domain.ErrUnauthorized)
 	}
-	claims, err := s.Tokens.ParseTranslationAt(token, now.UTC())
+	claims, err := s.Tokens.ParseRunningTranslationAt(token, now.UTC())
 	if err != nil {
 		return Claims{}, domain.ErrUnauthorized
 	}
@@ -277,12 +308,22 @@ func (s AuthorizationService) AuthorizeTranslationSession(ctx context.Context, t
 		return Claims{}, domain.ErrUnauthorized
 	}
 	state, err := store.TranslationSessionState(ctx, userID, sessionID, entitlementID, jti, now.UTC())
-	if err != nil {
-		// Store failures stay fail-closed and generic: they carry no identity
-		// match, so no terminal reason may be attached.
+	if errors.Is(err, domain.ErrUnauthorized) {
 		return Claims{}, domain.ErrUnauthorized
 	}
+	if err != nil {
+		// A store failure is not a verdict on the session. Report it as
+		// unavailable so the Agent applies its unreachable-Cloud tolerance
+		// instead of ending every live translation on one database blip.
+		// It still carries no identity match and no terminal reason, and the
+		// Agent fails closed once its tolerance runs out.
+		return Claims{}, fmt.Errorf("%w: translation session state", domain.ErrStoreUnavailable)
+	}
 	if state.Active {
+		if ttl, err := s.translationTTL(); err == nil && state.ExpiresAt.Sub(now) < ttl/2 {
+			// A failure costs nothing yet: the next check tries again.
+			_ = store.ExtendTranslationSession(ctx, userID, sessionID, jti, now.UTC().Add(ttl), now.UTC())
+		}
 		return claims, nil
 	}
 	// Only a full identity match reaches this point, so the store-resolved

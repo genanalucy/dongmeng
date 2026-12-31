@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -58,5 +59,36 @@ func TestRouterOptionsReceiveCaptchaServiceAndNoEmailVerificationWiring(t *testi
 	// configuration.
 	if options.RegistrationVerification != nil {
 		t.Fatal("router options wired a registration verification service")
+	}
+}
+
+func TestRouterOptionsWireRecordingsOnlyWhenEnabled(t *testing.T) {
+	options, err := newRouterOptions(config.Config{RecordingsDir: t.TempDir()}, nil, nil, nil)
+	if err != nil || options.Recordings != nil {
+		t.Fatalf("disabled recordings = %v, %v", options.Recordings, err)
+	}
+	options, err = newRouterOptions(config.Config{RecordingsEnabled: true, RecordingsDir: t.TempDir()}, nil, nil, nil)
+	if err != nil || options.Recordings == nil || options.Recordings.Blobs == nil || options.Recordings.Cleaner == nil {
+		t.Fatalf("enabled recordings = %v, %v", options.Recordings, err)
+	}
+	if _, err := newRouterOptions(config.Config{RecordingsEnabled: true, RecordingsDir: filepath.Join(t.TempDir(), "missing")}, nil, nil, nil); err == nil {
+		t.Fatal("a missing recordings directory did not stop startup")
+	}
+}
+
+func TestRouterOptionsWireEmailSignInOnlyWhenEnabled(t *testing.T) {
+	cfg := config.Config{EmailSignInSecret: string(bytes.Repeat([]byte("e"), auth.MinimumSecretBytes)), SMTPHost: "127.0.0.1", SMTPPort: 25, SMTPFrom: "no-reply@livetrans.example", SMTPConnectTimeout: time.Second, SMTPSendTimeout: time.Second}
+	options, err := newRouterOptions(cfg, nil, nil, nil)
+	if err != nil || options.EmailSignIn != nil {
+		t.Fatalf("disabled email sign-in = %v, %v", options.EmailSignIn, err)
+	}
+	cfg.EmailSignInEnabled = true
+	options, err = newRouterOptions(cfg, nil, nil, nil)
+	if err != nil || options.EmailSignIn == nil || options.EmailSignIn.Sender == nil {
+		t.Fatalf("enabled email sign-in = %v, %v", options.EmailSignIn, err)
+	}
+	cfg.SMTPHost = "mail.example.com"
+	if _, err := newRouterOptions(cfg, nil, nil, nil); err == nil {
+		t.Fatal("a public mail host did not stop startup")
 	}
 }

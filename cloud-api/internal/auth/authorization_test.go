@@ -347,6 +347,29 @@ func TestAuthorizationServiceCreatesPersistedTranslationGrant(t *testing.T) {
 	}
 }
 
+// The language pair travels with the session into the one persisted insert;
+// half a pair is refused before anything is written.
+func TestAuthorizationServicePersistsSessionLanguagesWithTheSession(t *testing.T) {
+	now := time.Date(2026, 11, 4, 5, 6, 7, 0, time.UTC)
+	userID := uuid.New()
+	store := &authorizationStoreStub{entitlement: mustTrial(t, userID, now.Add(-time.Hour))}
+	service := AuthorizationService{Store: store, Tokens: testIssuer(), NewID: idSequence(uuid.New(), uuid.New())}
+
+	grant, err := service.CreateTranslationSessionWithLanguages(context.Background(), userID, "test-install", "zh", "en", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.createdSessions) != 1 || store.createdSessions[0].session.SourceLanguage != "zh" || store.createdSessions[0].session.TargetLanguage != "en" || grant.Session.SourceLanguage != "zh" {
+		t.Fatalf("languages were not persisted with the session: %+v", store.createdSessions)
+	}
+	if _, err := service.CreateTranslationSessionWithLanguages(context.Background(), userID, "test-install", "zh", "", now); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("half a pair err = %v", err)
+	}
+	if len(store.createdSessions) != 1 {
+		t.Fatal("half a pair reached the store")
+	}
+}
+
 func TestAuthorizationServiceEnforcesConcurrentSessionLimitAtomically(t *testing.T) {
 	now := time.Date(2026, 11, 4, 5, 6, 7, 0, time.UTC)
 	userID := uuid.New()

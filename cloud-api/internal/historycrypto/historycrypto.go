@@ -143,7 +143,12 @@ func (c *Cipher) OpenTurn(userID, sessionID, turnID uuid.UUID, keyVersion int, n
 
 // dataKey derives the AES-256 data key for one user and key version.
 func (c *Cipher) dataKey(userID uuid.UUID, version int) ([]byte, error) {
-	reader := newHKDF(c.rootKey, info(userID, version))
+	return c.derive(info(userID, version))
+}
+
+// derive returns the AES-256-sized key for one HKDF info string.
+func (c *Cipher) derive(info []byte) ([]byte, error) {
+	reader := newHKDF(c.rootKey, info)
 	key := make([]byte, keySizeBytes)
 	if _, err := io.ReadFull(reader, key); err != nil {
 		return nil, fmt.Errorf("%w: key derivation failed", ErrCrypto)

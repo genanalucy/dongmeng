@@ -141,6 +141,20 @@ func (s *lifecycleSessionStore) RevokeTranslationSession(_ context.Context, user
 	return nil
 }
 
+func (s *lifecycleSessionStore) ExtendTranslationSession(_ context.Context, userID, sessionID, jti uuid.UUID, until, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, exists := s.sessions[sessionID]
+	if s.entitlement.ExpiresAt.Before(until) {
+		until = s.entitlement.ExpiresAt
+	}
+	if exists && record.session.UserID == userID && record.session.JTI == jti && record.state == lifecycleSessionActive && record.session.ExpiresAt.After(now) && until.After(record.session.ExpiresAt) {
+		record.session.ExpiresAt = until
+		s.sessions[sessionID] = record
+	}
+	return nil
+}
+
 func (s *lifecycleSessionStore) TranslationSessionState(_ context.Context, userID, sessionID, entitlementID, jti uuid.UUID, now time.Time) (domain.TranslationSessionAuthorization, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

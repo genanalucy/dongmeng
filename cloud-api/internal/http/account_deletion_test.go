@@ -100,7 +100,7 @@ func TestDeleteAccountRequiresAuthenticationAndEnabledSubject(t *testing.T) {
 	// The persisted lifecycle disabled the account as part of deletion, so the
 	// same bearer token must stop authorizing every protected route, including
 	// a repeated deletion request.
-	store.enabled = false
+	store.enabled, store.deleted = false, true
 	token := adminAccessToken(t, issuer, owner, domain.RoleUser, now)
 	for _, path := range []string{"/api/v1/account", "/api/v1/users/me", "/api/v1/account/overview"} {
 		method := http.MethodGet
@@ -155,5 +155,18 @@ func TestDeleteAccountIsSubjectScopedAndNeverUsesClientTargets(t *testing.T) {
 	response := accountRequest(router, http.MethodDelete, "/api/v1/account?user_id="+uuid.NewString(), adminAccessToken(t, issuer, owner, domain.RoleUser, now), `{"username":"deletion_01"}`)
 	if response.Code != http.StatusNoContent || store.deleteInput.UserID != owner {
 		t.Fatalf("response/subject = %d/%s", response.Code, store.deleteInput.UserID)
+	}
+}
+
+func TestDeleteAccountAcceptsThePlaceholderShownInsteadOfAMissingUsername(t *testing.T) {
+	owner := uuid.New()
+	store := &accountDeletionTestStore{adminContractStore: adminContractStore{enabled: true}}
+	router, issuer, now := newAccountDeletionRouter(t, store)
+	response := accountRequest(router, http.MethodDelete, "/api/v1/account", adminAccessToken(t, issuer, owner, domain.RoleUser, now), `{"username":"旧版用户"}`)
+	if response.Code != http.StatusNoContent || store.deleteInput.Username != domain.LegacyUsername || store.deleteInput.UserID != owner {
+		t.Fatalf("response = %d %s, input = %#v", response.Code, response.Body, store.deleteInput)
+	}
+	if _, err := domain.ParseUsername(domain.LegacyUsername); err == nil {
+		t.Fatal("the placeholder must never be a valid username")
 	}
 }

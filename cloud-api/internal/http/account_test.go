@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -34,7 +35,7 @@ type accountTestStore struct {
 	profileUser   uuid.UUID
 }
 
-func (s *accountTestStore) AccountOverview(_ context.Context, user uuid.UUID) (domain.AccountOverview, error) {
+func (s *accountTestStore) AccountOverview(_ context.Context, user uuid.UUID, _ time.Time) (domain.AccountOverview, error) {
 	s.overviewUser = user
 	return s.overview, s.overviewErr
 }
@@ -99,7 +100,7 @@ func TestAccountOverviewUsesTokenSubjectAndHidesPrivateIdentity(t *testing.T) {
 			t.Fatalf("overview leaked %q: %s", private, body)
 		}
 	}
-	for _, required := range []string{`"username":"旧版用户"`, `"active":true`, `"remaining_seconds":3600`, `"audio_seconds":42`, `"session_count":3`} {
+	for _, required := range []string{`"username":"旧版用户"`, `"active":true`, `"remaining_seconds":3600`, `"period_starts_at":"2026-08-27T11:00:00Z"`, `"audio_seconds":42`, `"session_count":3`} {
 		if !strings.Contains(body, required) {
 			t.Fatalf("overview missing %q: %s", required, body)
 		}
@@ -137,7 +138,7 @@ func TestAccountIdentityProfileIsSubjectScopedAndMasked(t *testing.T) {
 	if response.Code != http.StatusOK || store.profileUser != owner {
 		t.Fatalf("status/subject = %d/%s", response.Code, store.profileUser)
 	}
-	assertJSONSchema(t, response.Body.Bytes(), object(map[string]jsonSchema{"username": {}, "email": {allowSensitive: true}, "masked_phone": {}}))
+	assertJSONSchema(t, response.Body.Bytes(), object(map[string]jsonSchema{"username": {}, "email": {allowSensitive: true}, "masked_phone": {}, "email_verified": {}, "apple_linked": {}}))
 	for _, forbidden := range []string{"+8613800138000", "password", "token", "phone"} {
 		if strings.Contains(response.Body.String(), forbidden) && forbidden != "phone" {
 			t.Fatalf("profile leaked %q", forbidden)
@@ -156,7 +157,7 @@ func TestAccountIdentityProfileSupportsLegacyAndRejectsDisabledSubject(t *testin
 	}
 	store.enabled = false
 	response = accountRequest(router, http.MethodGet, "/api/v1/account/identity", token, "")
-	if response.Code != http.StatusUnauthorized || store.profileUser != owner {
+	if response.Code != http.StatusForbidden || store.profileUser != owner {
 		t.Fatalf("disabled profile = %d/%s", response.Code, store.profileUser)
 	}
 }
@@ -203,6 +204,29 @@ func TestAccountIdentityMapsCredentialAndConflictFailuresToGenericResponses(t *t
 				t.Fatalf("response = %d %s", response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestAccountIdentityCountsWrongPasswordsLikeSignIn(t *testing.T) {
+	owner := uuid.New()
+	const body = `{"username":"alice_01","current_password":"Aa123456"}`
+	for _, test := range []struct {
+		err      error
+		released int
+	}{{nil, 1}, {domain.ErrConflict, 1}, {domain.ErrUnauthorized, 0}, {errors.New("down"), 0}} {
+		store := &accountTestStore{adminContractStore: adminContractStore{enabled: true}, identityErr: test.err}
+		router, issuer, now := newAccountRouter(t, store)
+		accountRequest(router, http.MethodPatch, "/api/v1/account/identity", adminAccessToken(t, issuer, owner, domain.RoleUser, now), body)
+		if len(store.loginAttempts) != 1 || store.loginReleases != test.released {
+			t.Fatalf("%v: %d counted, %d taken back, want 1 and %d", test.err, len(store.loginAttempts), store.loginReleases, test.released)
+		}
+	}
+
+	store := &accountTestStore{adminContractStore: adminContractStore{enabled: true, loginLimitErr: domain.RateLimitedError{RetryAfterSeconds: 1200}}}
+	router, issuer, now := newAccountRouter(t, store)
+	response := accountRequest(router, http.MethodPatch, "/api/v1/account/identity", adminAccessToken(t, issuer, owner, domain.RoleUser, now), body)
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "1200" || store.identityInput.UserID != uuid.Nil {
+		t.Fatalf("over the limit: %d %s", response.Code, response.Body)
 	}
 }
 
@@ -311,7 +335,7 @@ func TestAccountResponsesUseOnlySafeJSONKeys(t *testing.T) {
 		method, path, body string
 		schema             jsonSchema
 	}{
-		{http.MethodGet, "/api/v1/account/overview", "", object(map[string]jsonSchema{"username": {}, "entitlement": object(map[string]jsonSchema{"kind": {}, "starts_at": {}, "expires_at": {}, "active": {}, "remaining_seconds": {}}), "usage": object(map[string]jsonSchema{"audio_seconds": {}, "session_count": {}, "last_used_at": {}})})},
+		{http.MethodGet, "/api/v1/account/overview", "", object(map[string]jsonSchema{"username": {}, "entitlement": object(map[string]jsonSchema{"kind": {}, "starts_at": {}, "period_starts_at": {}, "expires_at": {}, "active": {}, "remaining_seconds": {}}), "usage": object(map[string]jsonSchema{"audio_seconds": {}, "session_count": {}, "last_used_at": {}})})},
 		{http.MethodGet, "/api/v1/account/usage?limit=1&offset=0", "", object(map[string]jsonSchema{"usage": array(object(map[string]jsonSchema{"session_id": {}, "started_at": {}, "ended_at": {}, "duration_seconds": {}, "source_language": {}, "target_language": {}}))})},
 		{http.MethodPatch, "/api/v1/account/identity", `{"username":"alice_01","email":"alice@example.test","phone":"13800138000","current_password":"x"}`, object(map[string]jsonSchema{"id": {}, "username": {}, "role": {}, "created_at": {}})},
 	} {

@@ -38,6 +38,10 @@ func (s *agentContractStore) TranslationSessionState(_ context.Context, user, se
 	return s.stateResult, nil
 }
 
+func (s *agentContractStore) ExtendTranslationSession(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time, time.Time) error {
+	return nil
+}
+
 const testAgentServiceToken = "agent-service-token-0123456789abcdef0123456789abcdef"
 
 var agentTestNow = time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
@@ -245,13 +249,28 @@ func TestAgentInternalAuthorizeUnparseableTokenFailsClosedWithoutReason(t *testi
 	}
 }
 
-func TestAgentInternalAuthorizeStoreFailureFailsClosedWithoutReason(t *testing.T) {
+// A store failure is reported as unavailable (503), never as a denial: the
+// Agent then applies its bounded unreachable-Cloud tolerance and still fails
+// closed if the store does not come back. It must carry no reason.
+func TestAgentInternalAuthorizeStoreFailureIsUnavailableWithoutReason(t *testing.T) {
 	issuer := agentTestTokenIssuer()
 	store := &agentContractStore{stateErr: context.DeadlineExceeded}
 	router := newAgentInternalRouter(t, store, testAgentServiceToken)
 
 	response := agentInternalRequest(router, http.MethodPost, AgentInternalAuthorizePath, testAgentServiceToken, `{"token":"`+agentTestToken(t, issuer)+`"}`)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"active":false`) || strings.Contains(response.Body.String(), "reason") {
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), `"active"`) || strings.Contains(response.Body.String(), "reason") {
+		t.Fatalf("response = %d %s", response.Code, response.Body.String())
+	}
+}
+
+// A store that finds no matching session is a definitive denial, not an outage.
+func TestAgentInternalAuthorizeUnknownSessionStaysDenied(t *testing.T) {
+	issuer := agentTestTokenIssuer()
+	store := &agentContractStore{stateErr: domain.ErrUnauthorized}
+	router := newAgentInternalRouter(t, store, testAgentServiceToken)
+
+	response := agentInternalRequest(router, http.MethodPost, AgentInternalAuthorizePath, testAgentServiceToken, `{"token":"`+agentTestToken(t, issuer)+`"}`)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"active":false`) {
 		t.Fatalf("response = %d %s", response.Code, response.Body.String())
 	}
 }

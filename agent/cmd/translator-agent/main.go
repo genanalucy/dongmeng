@@ -17,7 +17,20 @@ import (
 	"translator-agent/internal/config"
 	"translator-agent/internal/server"
 	"translator-agent/internal/sessionauth"
+	"translator-agent/internal/speechlang"
 )
+
+// governanceHTTPClient is used for the once-a-second per-session Cloud
+// authorization poll. The default transport keeps only two idle connections
+// per host, so with more than two live sessions most polls paid for a new
+// TCP connection. Per-request deadlines come from the caller's context.
+func governanceHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}
 
 func allowedOrigins(extra string) map[string]struct{} {
 	origins := make(map[string]struct{}, len(server.DefaultOrigins))
@@ -39,9 +52,19 @@ func main() {
 		logger.Error("agent configuration invalid", "error_code", "INVALID_CONFIGURATION")
 		os.Exit(1)
 	}
+	speechLanguages, err := speechlang.FromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("speech language configuration invalid", "error_code", "INVALID_SPEECH_LANGUAGES")
+		os.Exit(1)
+	}
 	sessionAuthConfig, err := config.LoadSessionAuth(os.Getenv)
 	if err != nil {
 		logger.Error("session authorization configuration invalid", "error_code", "INVALID_SESSION_AUTH_CONFIGURATION")
+		os.Exit(1)
+	}
+	maxActive, err := config.LoadMaxActive(os.Getenv)
+	if err != nil {
+		logger.Error("translation limit invalid", "error_code", "INVALID_TRANSLATION_MAX_ACTIVE")
 		os.Exit(1)
 	}
 	var sessionVerifier *sessionauth.Verifier
@@ -63,7 +86,7 @@ func main() {
 	var cloudAuthorizer server.CloudAuthorizer
 	if sessionAuthConfig.CloudAuthorizeURL != "" {
 		cloudClient, err := cloudauth.NewClient(
-			sessionAuthConfig.CloudAuthorizeURL, sessionAuthConfig.CloudServiceToken, &http.Client{},
+			sessionAuthConfig.CloudAuthorizeURL, sessionAuthConfig.CloudServiceToken, governanceHTTPClient(),
 		)
 		if err != nil {
 			logger.Error("session authorization configuration invalid", "error_code", "INVALID_SESSION_AUTH_CONFIGURATION")
@@ -72,19 +95,30 @@ func main() {
 		cloudAuthorizer = cloudClient
 	}
 
+	astClient := ast.NewConfiguredClient(cfg)
+	if _, unavailable := astClient.(ast.UnavailableClient); unavailable && cfg.TranslationProvider != "qwen" {
+		environment, _ := config.LoadEnvironment(os.Getenv)
+		if environment == "production" {
+			logger.Error("official AST codec required in production", "error_code", "AST_CODEC_UNAVAILABLE")
+			os.Exit(1)
+		}
+	}
+	agent := server.New(server.Options{
+		ASTClient: ast.NewRoutingClient(astClient, cfg),
+		Origins:   allowedOrigins(os.Getenv("TRANSLATOR_AGENT_EXTRA_ORIGINS")),
+		Logger:    logger, SessionVerifier: sessionVerifier,
+		CloudAuthorizer:    cloudAuthorizer,
+		SupportedLanguages: speechLanguages,
+		MaxActive:          maxActive,
+		Governance: server.GovernanceTimings{
+			Interval:  sessionAuthConfig.ReauthInterval,
+			Timeout:   sessionAuthConfig.ReauthTimeout,
+			Tolerance: sessionAuthConfig.ReauthTolerance,
+		},
+	})
 	httpServer := &http.Server{
-		Addr: server.DefaultAddress,
-		Handler: server.New(server.Options{
-			ASTClient: ast.NewRoutingClient(ast.NewConfiguredClient(cfg), cfg),
-			Origins:   allowedOrigins(os.Getenv("TRANSLATOR_AGENT_EXTRA_ORIGINS")),
-			Logger:    logger, SessionVerifier: sessionVerifier,
-			CloudAuthorizer: cloudAuthorizer,
-			Governance: server.GovernanceTimings{
-				Interval:  sessionAuthConfig.ReauthInterval,
-				Timeout:   sessionAuthConfig.ReauthTimeout,
-				Tolerance: sessionAuthConfig.ReauthTolerance,
-			},
-		}).Handler(),
+		Addr:              server.DefaultAddress,
+		Handler:           agent.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -96,7 +130,10 @@ func main() {
 		logger.Error("agent failed to bind", "error_code", "BIND_FAILED")
 		os.Exit(1)
 	}
-	logger.Info("agent started", "event", "listening")
+	logger.Info("agent started", "event", "listening", "provider", cfg.TranslationProvider)
+	if cfg.TranslationProvider == "qwen" {
+		logger.Info("translation model selected", "model", "qwen3.8-livetranslate-flash-realtime")
+	}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpServer.Serve(listener) }()
@@ -105,9 +142,18 @@ func main() {
 	defer stop()
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// A second signal stops the process at once.
+		stop()
+		logger.Info("agent stopping", "event", "draining")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), server.DrainLimit)
 		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		// Shutdown closes the port but does not know about running
+		// translations: those are WebSockets, which Drain waits for.
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- httpServer.Shutdown(shutdownCtx) }()
+		running, clean := agent.Drain(shutdownCtx, server.DrainGrace)
+		logger.Info("agent stopped", "event", "drained", "translations", running, "all_finished", clean)
+		if err := <-shutdown; err != nil {
 			logger.Error("agent shutdown failed", "error_code", "SHUTDOWN_FAILED")
 			os.Exit(1)
 		}

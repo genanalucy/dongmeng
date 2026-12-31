@@ -16,7 +16,7 @@ import (
 // access token immediately, not just at natural expiry.
 func (p *Postgres) UserAuthState(ctx context.Context, user uuid.UUID) (domain.UserAuthState, error) {
 	var state domain.UserAuthState
-	err := p.pool.QueryRow(ctx, `SELECT disabled_at IS NULL,auth_version FROM users WHERE id=$1`, user).Scan(&state.Enabled, &state.AuthVersion)
+	err := p.pool.QueryRow(ctx, `SELECT disabled_at IS NULL,deleted_at IS NOT NULL,auth_version FROM users WHERE id=$1`, user).Scan(&state.Enabled, &state.Deleted, &state.AuthVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.UserAuthState{}, domain.ErrNotFound
 	}
@@ -73,7 +73,7 @@ func (p *Postgres) ChangeAdminPassword(ctx context.Context, x domain.AdminPasswo
 		if tag.RowsAffected() == 0 {
 			return domain.ErrConflict
 		}
-		if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,$2) WHERE user_id=$1 AND revoked_at IS NULL`, x.AdminID, x.Now.UTC()); err != nil {
+		if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,GREATEST($2::timestamptz,created_at)) WHERE user_id=$1 AND revoked_at IS NULL`, x.AdminID, x.Now.UTC()); err != nil {
 			return storeErr(err)
 		}
 		// The audit record deliberately carries no metadata: no password

@@ -4,16 +4,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/dngmeng/cloud-api/internal/domain"
 )
 
 const (
@@ -59,7 +64,13 @@ func Recoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					logger.Error("request panic recovered", "request_id", RequestIDFromContext(r.Context()))
+					// The value itself may quote user data, except when the
+					// runtime made it ("index out of range ...").
+					cause := fmt.Sprintf("%T", recovered)
+					if failure, ok := recovered.(runtime.Error); ok {
+						cause = failure.Error()
+					}
+					logger.Error("request panic recovered", "request_id", RequestIDFromContext(r.Context()), "route", routePattern(r), "cause", cause, "stack", string(debug.Stack()))
 					writeError(w, r, http.StatusInternalServerError, "internal_error")
 				}
 			}()
@@ -107,10 +118,16 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			logger.Info("http request",
+			route, level := routePattern(r), slog.LevelInfo
+			if route == AgentInternalAuthorizePath && status == http.StatusOK {
+				// The Agent asks once a second for every running translation.
+				// Answered checks would bury everything else in the log.
+				level = slog.LevelDebug
+			}
+			logger.Log(r.Context(), level, "http request",
 				"request_id", RequestIDFromContext(r.Context()),
 				"method", r.Method,
-				"route", routePattern(r),
+				"route", route,
 				"status", status,
 				"response_bytes", writer.bytes,
 				"duration_ms", time.Since(started).Milliseconds(),
@@ -178,10 +195,22 @@ type visitor struct {
 	lastSeen time.Time
 }
 
-// Limiter is a bounded, per-instance token bucket keyed by the direct peer IP.
-// It deliberately ignores forwarding headers unless a future trusted-proxy
-// configuration explicitly enables them.
+// accountPatience is how long a signed-in request may wait for its turn. A new
+// phone pulls its history page by page, up to 100 pages in a row; on a fast
+// network that is more than the rate, and a refusal would leave it with half
+// of the history until the app syncs again.
+const accountPatience = time.Second
+
+// Limiter is a bounded, per-instance token bucket. Signed-in requests are
+// counted per account, all others per client address: a class or a meeting
+// shares one public address, and one person opening the app sends about ten
+// requests. A signed-in request beyond the rate waits up to accountPatience
+// before it is refused; one without an account is refused at once.
 type Limiter struct {
+	// Account returns who a request belongs to, or "" when it does not carry a
+	// valid access token. Nil counts everything by address.
+	Account func(*http.Request) string
+
 	mu        sync.Mutex
 	visitors  map[string]*visitor
 	rate      float64
@@ -207,13 +236,42 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !l.allow(clientIP(r.RemoteAddr)) {
+		key, patience := l.key(r)
+		wait, ok := l.take(key, patience)
+		if !ok {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, r, http.StatusTooManyRequests, "rate_limited")
 			return
 		}
+		if wait > 0 {
+			turn := time.NewTimer(wait)
+			defer turn.Stop()
+			select {
+			case <-turn.C:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// key says whom a request counts for and how long it may wait for its turn.
+func (l *Limiter) key(r *http.Request) (string, time.Duration) {
+	if l.Account != nil {
+		if account := l.Account(r); account != "" {
+			return "account:" + account, accountPatience
+		}
+	}
+	return limiterKey(r), 0
+}
+
+// limiterKey buckets by the real client. Behind the local reverse proxy every
+// request arrives from loopback, so keying on RemoteAddr alone put all users
+// in one shared bucket; trustedClientIP only honours a single
+// X-Forwarded-For value when the direct peer is loopback.
+func limiterKey(r *http.Request) string {
+	return domain.ClientNetwork(trustedClientIP(r))
 }
 
 func clientIP(remoteAddress string) string {
@@ -225,6 +283,13 @@ func clientIP(remoteAddress string) string {
 }
 
 func (l *Limiter) allow(key string) bool {
+	_, ok := l.take(key, 0)
+	return ok
+}
+
+// take books one request of key and says how long it has to wait for its turn.
+// It books nothing when that would be longer than patience.
+func (l *Limiter) take(key string, patience time.Duration) (time.Duration, bool) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -232,35 +297,43 @@ func (l *Limiter) allow(key string) bool {
 	current, ok := l.visitors[key]
 	if !ok {
 		if !l.makeRoom(now) {
-			return false
+			return 0, false
 		}
 		l.visitors[key] = &visitor{tokens: l.burst - 1, lastSeen: now}
-		return true
+		return 0, true
 	}
 	elapsed := now.Sub(current.lastSeen).Seconds()
 	current.tokens = min(l.burst, current.tokens+elapsed*l.rate)
 	current.lastSeen = now
 	if current.tokens < 1 {
-		return false
+		// Compared as seconds: at a very low rate a Duration would overflow.
+		short := (1 - current.tokens) / l.rate
+		if short > patience.Seconds() {
+			return 0, false
+		}
+		current.tokens--
+		return time.Duration(short * float64(time.Second)), true
 	}
 	current.tokens--
-	return true
+	return 0, true
 }
 
 func (l *Limiter) makeRoom(now time.Time) bool {
 	if len(l.visitors) < maxVisitors {
 		return true
 	}
-	// Sweep at most once per minute under high-cardinality traffic. Unknown
+	// Sweep at most once a second under high-cardinality traffic. Unknown
 	// peers are rejected while the bounded table is full instead of forcing an
-	// O(n) scan or evicting active visitors for every request.
-	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Minute {
+	// O(n) scan for every request. Whoever has the full allowance again can be
+	// forgotten without any difference to them; that takes seconds, so the
+	// table only stays full when thousands really are active at once.
+	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Second {
 		return false
 	}
 	l.lastSweep = now
 	cutoff := now.Add(-visitorTTL)
 	for key, current := range l.visitors {
-		if current.lastSeen.Before(cutoff) {
+		if current.lastSeen.Before(cutoff) || current.tokens+now.Sub(current.lastSeen).Seconds()*l.rate >= l.burst {
 			delete(l.visitors, key)
 		}
 	}

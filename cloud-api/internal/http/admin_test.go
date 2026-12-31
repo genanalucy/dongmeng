@@ -18,8 +18,12 @@ import (
 )
 
 type adminContractStore struct {
+	loginAttempts []domain.LoginAttempt
+	loginLimitErr error
+	loginReleases int
 	domain.Store
 	enabled           bool
+	deleted           bool
 	enabledErr        error
 	authVersion       int
 	users             []domain.User
@@ -134,7 +138,7 @@ func (s *adminContractStore) Register(_ context.Context, params domain.RegisterP
 }
 
 func (s *adminContractStore) UserAuthState(context.Context, uuid.UUID) (domain.UserAuthState, error) {
-	return domain.UserAuthState{Enabled: s.enabled, AuthVersion: s.authVersion}, s.enabledErr
+	return domain.UserAuthState{Enabled: s.enabled, Deleted: s.deleted, AuthVersion: s.authVersion}, s.enabledErr
 }
 
 func (s *adminContractStore) UserPasswordHash(context.Context, uuid.UUID) (string, error) {
@@ -283,7 +287,7 @@ func TestAdminRoutesEnforceAuthenticationRoleAndEnabledUser(t *testing.T) {
 	store.enabled = false
 	for _, endpoint := range []string{"/api/v1/admin/users", "/api/v1/admin/audit-logs"} {
 		response := adminRequest(router, endpoint, adminToken)
-		if response.Code != http.StatusUnauthorized {
+		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "account_disabled") {
 			t.Fatalf("disabled user %s status = %d", endpoint, response.Code)
 		}
 	}
@@ -512,7 +516,7 @@ func TestAdminPasswordChangeEnforcesAuthenticationRoleAndEnabledUser(t *testing.
 		t.Fatalf("user role status = %d %s", response.Code, response.Body.String())
 	}
 	store.enabled = false
-	if response := adminPasswordRequest(router, adminToken, body); response.Code != http.StatusUnauthorized {
+	if response := adminPasswordRequest(router, adminToken, body); response.Code != http.StatusForbidden {
 		t.Fatalf("disabled admin status = %d", response.Code)
 	}
 	if store.passwordChanged {
@@ -715,4 +719,14 @@ func TestRequireStillAcceptsPreMigrationTokensAgainstDefaultVersion(t *testing.T
 	if response := adminRequest(router, "/api/v1/admin/users", token); response.Code != http.StatusOK {
 		t.Fatalf("pre-migration token status = %d, want 200 while version stays 0", response.Code)
 	}
+}
+
+func (s *adminContractStore) ReserveLoginAttempt(_ context.Context, x domain.LoginAttempt, _ time.Time) error {
+	s.loginAttempts = append(s.loginAttempts, x)
+	return s.loginLimitErr
+}
+
+func (s *adminContractStore) ReleaseLoginAttempt(context.Context, domain.LoginAttempt) error {
+	s.loginReleases++
+	return nil
 }

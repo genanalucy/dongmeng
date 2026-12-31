@@ -154,7 +154,7 @@ func TestRequestIDIsSanitizedAndLoggedWithoutSensitiveData(t *testing.T) {
 	router.ServeHTTP(response, req)
 
 	requestID := response.Header().Get(requestIDHeader)
-	if response.Code != http.StatusNotFound || !requestIDPattern.MatchString(requestID) || strings.Contains(requestID, "bad") {
+	if response.Code != http.StatusNotFound || !requestIDPattern.MatchString(requestID) || strings.Contains(requestID, "log-injection") {
 		t.Fatalf("response = %d, request id = %q", response.Code, requestID)
 	}
 	logOutput := logs.String()

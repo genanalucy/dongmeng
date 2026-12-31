@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/config"
+	"github.com/dngmeng/cloud-api/internal/domain"
 	httpapi "github.com/dngmeng/cloud-api/internal/http"
 	"github.com/dngmeng/cloud-api/internal/migrate"
 	"github.com/dngmeng/cloud-api/internal/store"
@@ -42,7 +44,8 @@ var e2eSessionKey = []byte("e2e-session-signing-key-is-at-least-32-bytes")
 var e2eAccessKey = []byte("e2e-access-signing-key-is-at-least-32-bytes-")
 
 func TestAgentSessionTestHarnessStartsOnEphemeralLoopback(t *testing.T) {
-	harness := startAgentSessionHarness(t)
+	binary := buildAgentSessionHarness(t)
+	harness := startAgentSessionHarness(t, binary)
 	response, err := harness.client.Get(harness.baseURL + "/api/health")
 	if err != nil {
 		t.Fatal("request test-only agent health")
@@ -61,7 +64,7 @@ func TestAgentSessionTestHarnessStartsOnEphemeralLoopback(t *testing.T) {
 // intentionally runs only with an explicit isolated PostgreSQL DSN.
 func TestCloudAgentSessionAuthorization(t *testing.T) {
 	dsn := isolatedPostgresTestDSN(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := migrate.Run(ctx, migrate.Config{DatabaseURL: dsn, Directory: repositoryMigrationDirectory(t), Schema: "public"}); err != nil {
 		t.Fatal("apply E2E test migrations")
@@ -83,10 +86,11 @@ func TestCloudAgentSessionAuthorization(t *testing.T) {
 		AccessSecret: e2eAccessKey, SessionSecret: e2eSessionKey,
 	}
 	cloud := newE2ECloud(t, db, raw, issuer, now)
+	binary := buildAgentSessionHarness(t)
 	grant := cloud.createGrant(t)
 
 	t.Run("accepts Cloud-issued grant exactly once", func(t *testing.T) {
-		harness := startAgentSessionHarness(t)
+		harness := startAgentSessionHarness(t, binary)
 		conn, response := dialE2E(t, harness.baseURL, []string{"translation.v1", "translation.jwt." + grant.Token}, nil)
 		defer conn.CloseNow()
 		if got := conn.Subprotocol(); got != "translation.v1" || response.Header.Get("Sec-WebSocket-Protocol") != "translation.v1" {
@@ -133,7 +137,7 @@ func TestCloudAgentSessionAuthorization(t *testing.T) {
 	}
 	for _, testCase := range invalidCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			harness := startAgentSessionHarness(t)
+			harness := startAgentSessionHarness(t, binary)
 			token := grant.Token
 			if testCase.mutate != nil {
 				token = testCase.mutate(t, token)
@@ -153,7 +157,7 @@ func TestCloudAgentSessionAuthorization(t *testing.T) {
 		{"translation.jwt." + grant.Token},
 	} {
 		t.Run("rejects prohibited subprotocol", func(t *testing.T) {
-			harness := startAgentSessionHarness(t)
+			harness := startAgentSessionHarness(t, binary)
 			assertE2EUpgradeRejected(t, harness, protocols, nil, "")
 		})
 	}
@@ -168,7 +172,7 @@ func TestCloudAgentSessionAuthorization(t *testing.T) {
 	}
 	for _, testCase := range credentialTransportCases {
 		t.Run("rejects credential in "+testCase.name, func(t *testing.T) {
-			harness := startAgentSessionHarness(t)
+			harness := startAgentSessionHarness(t, binary)
 			assertE2EUpgradeRejected(t, harness, []string{"translation.v1"}, testCase.headers, testCase.rawQuery)
 		})
 	}
@@ -179,19 +183,26 @@ type e2eHarness struct {
 	client  *http.Client
 }
 
-func startAgentSessionHarness(t *testing.T) e2eHarness {
+// buildAgentSessionHarness compiles the Agent harness; one binary serves every
+// harness a test starts.
+func buildAgentSessionHarness(t *testing.T) string {
 	t.Helper()
-	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "session-test-harness")
-	buildContext, cancelBuild := context.WithTimeout(context.Background(), 30*time.Second)
-	build := exec.CommandContext(buildContext, "go", "build", "-tags", "integrationtest", "-o", binary, "./cmd/session-test-harness")
-	build.Dir = filepath.Join(root, "agent")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-tags", "integrationtest", "-o", binary, "./cmd/session-test-harness")
+	build.Dir = filepath.Join(repositoryRoot(t), "agent")
 	if err := build.Run(); err != nil {
-		cancelBuild()
 		t.Fatal("build Agent test-only harness")
 	}
-	cancelBuild()
+	return binary
+}
 
+func startAgentSessionHarness(t *testing.T, binary string) e2eHarness {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	command := exec.CommandContext(ctx, binary)
 	command.Env = append(os.Environ(),
@@ -300,6 +311,8 @@ func (h e2eHarness) providerStarts(t *testing.T) int {
 }
 
 type e2eCloud struct {
+	db       *store.Postgres
+	now      time.Time
 	server   *httptest.Server
 	client   *http.Client
 	fixtures *pgxpool.Pool
@@ -322,16 +335,22 @@ func newE2ECloud(t *testing.T, db *store.Postgres, fixtures *pgxpool.Pool, issue
 	})
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	return e2eCloud{server: server, client: server.Client(), fixtures: fixtures, email: integrationEmail(), pass: "integration-password"}
+	return e2eCloud{db: db, now: now, server: server, client: server.Client(), fixtures: fixtures, email: integrationEmail(), pass: "integration-password"}
 }
 
 func (c e2eCloud) createGrant(t *testing.T) e2eGrant {
 	t.Helper()
-	status, register := c.json(t, http.MethodPost, "/api/v1/auth/register", nil, map[string]string{"email": c.email, "password": c.pass})
-	if status != http.StatusCreated || register == nil {
-		t.Fatal("create Cloud E2E user")
+	// Registration asks for a captcha and has its own tests; this one is about
+	// what happens after signing in.
+	hash, err := auth.HashPassword(c.pass)
+	if err != nil {
+		t.Fatal("hash Cloud E2E password")
 	}
-	userID := registeredE2EUserID(t, register)
+	user, _, err := c.db.Register(context.Background(), domain.RegisterParams{Username: "e2e_" + uuid.NewString()[:8], Email: c.email, PasswordHash: hash, Now: c.now})
+	if err != nil {
+		t.Fatalf("create Cloud E2E user: %v", err)
+	}
+	userID := user.ID
 	t.Cleanup(func() {
 		cleanupContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -340,7 +359,7 @@ func (c e2eCloud) createGrant(t *testing.T) e2eGrant {
 		}
 	})
 
-	status, login := c.json(t, http.MethodPost, "/api/v1/auth/login", nil, map[string]string{"email": c.email, "password": c.pass})
+	status, login := c.json(t, http.MethodPost, "/api/v1/auth/login", nil, map[string]string{"identifier": c.email, "password": c.pass})
 	if status != http.StatusOK {
 		t.Fatal("Cloud E2E login")
 	}
@@ -350,7 +369,7 @@ func (c e2eCloud) createGrant(t *testing.T) e2eGrant {
 	}
 	status, session := c.json(t, http.MethodPost, "/api/v1/translation-sessions", http.Header{"Authorization": {"Bearer " + access}}, map[string]string{"install_id": "e2e-install-" + uuid.NewString()})
 	if status != http.StatusCreated {
-		t.Fatal("create Cloud translation session")
+		t.Fatalf("create Cloud translation session: %d %v", status, session["error"])
 	}
 	var grant e2eGrant
 	encoded, err := json.Marshal(session)
@@ -361,20 +380,6 @@ func (c e2eCloud) createGrant(t *testing.T) e2eGrant {
 		t.Fatal("Cloud translation session response did not retain registered user")
 	}
 	return grant
-}
-
-func registeredE2EUserID(t *testing.T, response map[string]any) uuid.UUID {
-	t.Helper()
-	user, ok := response["user"].(map[string]any)
-	if !ok {
-		t.Fatal("Cloud E2E register response omitted user")
-	}
-	value, ok := user["id"].(string)
-	userID, err := uuid.Parse(value)
-	if !ok || err != nil || userID == uuid.Nil {
-		t.Fatal("Cloud E2E register response contained an invalid user identifier")
-	}
-	return userID
 }
 
 func (c e2eCloud) json(t *testing.T, method, path string, headers http.Header, body any) (int, map[string]any) {

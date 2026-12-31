@@ -29,12 +29,14 @@ type scriptedAuthorizer struct {
 	decision cloudauth.Decision
 	err      error
 	calls    int
+	audio    cloudauth.Audio
 }
 
-func (a *scriptedAuthorizer) Authorize(context.Context, string) (cloudauth.Decision, error) {
+func (a *scriptedAuthorizer) Authorize(_ context.Context, _ string, audio cloudauth.Audio) (cloudauth.Decision, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
+	a.audio = audio
 	return a.decision, a.err
 }
 
@@ -75,16 +77,14 @@ func dialGoverned(t *testing.T, ts *httptest.Server) *websocket.Conn {
 // terminal event instead of leaving the connection half-open.
 func expectConnectionClosed(t *testing.T, conn *websocket.Conn) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		_, _, err := conn.Read(ctx)
-		cancel()
-		if err != nil {
+		if _, _, err := conn.Read(ctx); err != nil {
+			if ctx.Err() != nil {
+				t.Fatal("connection remained open after the terminal event")
+			}
 			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connection remained open after the terminal event")
 		}
 	}
 }
@@ -125,7 +125,8 @@ func TestInitialCloudDenialNeverStartsProvider(t *testing.T) {
 		{name: "ended", decision: cloudauth.Decision{Reason: cloudauth.ReasonEnded}, code: SessionEndedCode, message: sessionEndedMessage},
 		{name: "revoked", decision: cloudauth.Decision{Reason: cloudauth.ReasonRevoked}, code: SessionEndedCode, message: sessionEndedMessage},
 		{name: "expired", decision: cloudauth.Decision{Reason: cloudauth.ReasonExpired}, code: SessionEndedCode, message: sessionEndedMessage},
-		{name: "user disabled", decision: cloudauth.Decision{Reason: cloudauth.ReasonUserDisabled}, code: SessionEndedCode, message: sessionEndedMessage},
+		{name: "user disabled", decision: cloudauth.Decision{Reason: cloudauth.ReasonUserDisabled}, code: AccountDisabledCode, message: accountDisabledMessage},
+		{name: "quota exhausted", decision: cloudauth.Decision{Reason: cloudauth.ReasonQuotaExhausted}, code: QuotaExhaustedCode, message: quotaExhaustedMessage},
 		{name: "entitlement revoked", decision: cloudauth.Decision{Reason: cloudauth.ReasonEntitlementRevoked}, code: SessionEndedCode, message: sessionEndedMessage},
 		// An unknown reason must collapse to the generic ended code.
 		{name: "unknown reason collapses", decision: cloudauth.Decision{Reason: "freeform"}, code: SessionEndedCode, message: sessionEndedMessage},
@@ -170,7 +171,8 @@ func TestPeriodicRevocationTerminatesLiveConnectionInsideDeadline(t *testing.T) 
 	}{
 		{name: "replaced by device", decision: cloudauth.Decision{Reason: cloudauth.ReasonReplacedByDevice}, code: SessionReplacedCode, message: sessionReplacedMessage},
 		{name: "ended", decision: cloudauth.Decision{Reason: cloudauth.ReasonEnded}, code: SessionEndedCode, message: sessionEndedMessage},
-		{name: "user disabled", decision: cloudauth.Decision{Reason: cloudauth.ReasonUserDisabled}, code: SessionEndedCode, message: sessionEndedMessage},
+		{name: "user disabled", decision: cloudauth.Decision{Reason: cloudauth.ReasonUserDisabled}, code: AccountDisabledCode, message: accountDisabledMessage},
+		{name: "quota exhausted", decision: cloudauth.Decision{Reason: cloudauth.ReasonQuotaExhausted}, code: QuotaExhaustedCode, message: quotaExhaustedMessage},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeClient{}
@@ -268,7 +270,7 @@ func TestSustainedUnreachableCloudFailsClosedInsideDeadline(t *testing.T) {
 	expectConnectionClosed(t, conn)
 }
 
-func TestDuplicateIdentityConnectionSupersedesTheOlderConnection(t *testing.T) {
+func TestOverlappingTurnsOfOneSessionCoexist(t *testing.T) {
 	fake := &fakeClient{}
 	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}}
 	ts := testGovernedHTTPServer(t, fake, authorizer, testGovernanceTimings)
@@ -288,17 +290,16 @@ func TestDuplicateIdentityConnectionSupersedesTheOlderConnection(t *testing.T) {
 		t.Fatalf("second event = %#v, want ready", event)
 	}
 
-	// The older connection for the same verified identity is cancelled and
-	// its socket closed inside the deadline.
-	expectConnectionClosed(t, first)
-	// The newer connection keeps running.
-	writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
-	if err := second.Write(writeCtx, websocket.MessageBinary, make([]byte, PCMFrameBytes-1)); err != nil {
-		t.Fatal(err)
-	}
-	writeCancel()
-	if event := readEvent(t, second); event.Code != "INVALID_PCM_FRAME" {
-		t.Fatalf("event = %#v, want INVALID_PCM_FRAME proving the replacement still runs", event)
+	// Both still answer: the older turn may be finishing its voice.
+	for _, conn := range []*websocket.Conn{second, first} {
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
+		if err := conn.Write(writeCtx, websocket.MessageBinary, make([]byte, PCMFrameBytes-1)); err != nil {
+			t.Fatal(err)
+		}
+		writeCancel()
+		if event := readEvent(t, conn); event.Code != "INVALID_PCM_FRAME" {
+			t.Fatalf("event = %#v, want INVALID_PCM_FRAME", event)
+		}
 	}
 }
 
@@ -328,5 +329,122 @@ func TestGovernanceKeepsRunningForAnActiveSession(t *testing.T) {
 	writeCancel()
 	if event := readEvent(t, conn); event.Code != "INVALID_PCM_FRAME" {
 		t.Fatalf("event = %#v, want INVALID_PCM_FRAME proving the session still runs", event)
+	}
+}
+
+// reported returns the last speech total the Cloud was told about.
+func (a *scriptedAuthorizer) reported() cloudauth.Audio {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.audio
+}
+
+// A turn shorter than one check interval must still be metered: its total is
+// sent after the connection is gone.
+func TestSpeechIsMeteredEvenWhenTheConnectionEndsBeforeTheNextCheck(t *testing.T) {
+	fake := &fakeClient{}
+	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}}
+	ts := testGovernedHTTPServer(t, fake, authorizer, GovernanceTimings{Interval: time.Second, Timeout: 250 * time.Millisecond, Tolerance: 400 * time.Millisecond})
+	defer ts.Close()
+
+	conn := dialGoverned(t, ts)
+	defer conn.CloseNow()
+	startAuthorized(t, conn, nil)
+	if event := readEvent(t, conn); event.Type != "ready" {
+		t.Fatalf("event = %#v, want ready", event)
+	}
+	if first := authorizer.reported(); first != (cloudauth.Audio{}) {
+		t.Fatalf("audio on connect = %#v, want none", first)
+	}
+	// 25 frames of 80 ms are two seconds of speech.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for range 25 {
+		if err := conn.Write(ctx, websocket.MessageBinary, make([]byte, PCMFrameBytes)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"finish"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for fake.session.finishes() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("provider session was never finished")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+	for deadline := time.Now().Add(3 * time.Second); authorizer.reported().Seconds != 2; {
+		if time.Now().After(deadline) {
+			t.Fatalf("reported audio = %#v, want 2 seconds", authorizer.reported())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The Cloud is asked at every interval but told the total only once enough of
+// it is new, and a failed report is sent again.
+func TestRunningConnectionReportsSpeechInSteps(t *testing.T) {
+	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}}
+	s := &Server{cloudAuthorizer: authorizer, governance: GovernanceTimings{Timeout: time.Second}}
+	meter := newAudioMeter()
+	check := func(seconds, want int) {
+		t.Helper()
+		meter.frames.Store(int64(seconds * 1000 / pcmFrameMilliseconds))
+		_, _ = s.authorizeRunning(context.Background(), "token", meter)
+		if got := authorizer.reported(); got.ConnectionID != meter.connectionID || got.Seconds != want {
+			t.Fatalf("after %d s the Cloud was told %#v, want %d s", seconds, got, want)
+		}
+	}
+	check(0, 0)
+	check(1, 1)
+	check(5, 0)
+	check(6, 6)
+	check(9, 0)
+	authorizer.mu.Lock()
+	authorizer.err = cloudauth.ErrUnavailable
+	authorizer.mu.Unlock()
+	check(11, 11)
+	authorizer.mu.Lock()
+	authorizer.err = nil
+	authorizer.mu.Unlock()
+	check(12, 12)
+	check(13, 0)
+	s.reportRemainingAudio("token", meter)
+	if got := authorizer.reported(); got.Seconds != 13 {
+		t.Fatalf("the last report was %#v, want 13 s", got)
+	}
+}
+
+// Nothing makes up for the last report, so it outlasts a Cloud restart, but
+// not the Agent's own shutdown.
+func TestLastReportIsRepeatedUntilTheCloudAnswers(t *testing.T) {
+	old := finalReportRetry
+	finalReportRetry = 20 * time.Millisecond
+	defer func() { finalReportRetry = old }()
+	authorizer := &scriptedAuthorizer{decision: cloudauth.Decision{Active: true}, err: cloudauth.ErrUnavailable}
+	s := &Server{cloudAuthorizer: authorizer, governance: GovernanceTimings{Timeout: time.Second}, drain: newDrainState()}
+	meter := newAudioMeter()
+	meter.frames.Store(25)
+	time.AfterFunc(30*time.Millisecond, func() {
+		authorizer.mu.Lock()
+		defer authorizer.mu.Unlock()
+		authorizer.err = nil
+	})
+	s.reportRemainingAudio("token", meter)
+	if got := meter.acknowledged.Load(); got != 2 {
+		t.Fatalf("acknowledged %d s, want 2", got)
+	}
+
+	authorizer.err = cloudauth.ErrUnavailable
+	finalReportRetry = time.Minute
+	close(s.drain.cutOff)
+	meter.frames.Store(50)
+	done := make(chan struct{})
+	go func() { defer close(done); s.reportRemainingAudio("token", meter) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the last report held up the shutdown")
 	}
 }

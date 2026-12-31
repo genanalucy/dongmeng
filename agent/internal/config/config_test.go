@@ -282,3 +282,16 @@ func TestLoadEnvironment(t *testing.T) {
 		t.Fatal("invalid environment was accepted")
 	}
 }
+
+func TestLoadMaxActive(t *testing.T) {
+	for raw, want := range map[string]int{"": 0, "0": 0, " 20 ": 20, "-1": -1, "many": -1, "1.5": -1} {
+		got, err := LoadMaxActive(func(string) string { return raw })
+		if want < 0 {
+			if err == nil {
+				t.Fatalf("%q was accepted", raw)
+			}
+		} else if err != nil || got != want {
+			t.Fatalf("%q = %d, %v", raw, got, err)
+		}
+	}
+}

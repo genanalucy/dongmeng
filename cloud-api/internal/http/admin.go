@@ -137,7 +137,7 @@ func (a api) codeBatch(w http.ResponseWriter, r *http.Request) {
 	for range in.Count {
 		code, h, e := auth.RandomCode()
 		if e != nil {
-			writeError(w, r, 500, "internal_error")
+			internalError(w, r, e)
 			return
 		}
 		codes = append(codes, code)

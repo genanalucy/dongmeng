@@ -6,11 +6,13 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dngmeng/cloud-api/internal/auth"
 	"github.com/dngmeng/cloud-api/internal/domain"
+	"github.com/google/uuid"
 )
 
 // AgentInternalAuthorizePath is the internal, service-to-service endpoint the
@@ -28,6 +30,39 @@ const maxAgentTokenBytes = 4096
 // boundary reuses. It is the same facade the public session endpoints use.
 type agentSessionAuthorizer interface {
 	AuthorizeTranslationSession(ctx context.Context, token string, now time.Time) (auth.Claims, error)
+	RecordSessionAudio(ctx context.Context, token string, connection uuid.UUID, seconds int, now time.Time) error
+	CheckRunningQuota(ctx context.Context, claims auth.Claims, now time.Time) error
+}
+
+// The Agent reports the speech seconds of one connection in headers, not in
+// the body: a Cloud or Agent that predates them simply ignores them, so the
+// two can be deployed in either order.
+const (
+	agentConnectionHeader   = "X-LiveTrans-Connection-ID"
+	agentAudioSecondsHeader = "X-LiveTrans-Audio-Seconds"
+	// maxReportedAudioSeconds is far above what one connection can stream;
+	// anything larger is a malformed report.
+	maxReportedAudioSeconds = 86400
+)
+
+func reportedAudio(r *http.Request) (uuid.UUID, int, bool) {
+	connection, err := uuid.Parse(r.Header.Get(agentConnectionHeader))
+	if err != nil || connection == uuid.Nil {
+		return uuid.Nil, 0, false
+	}
+	seconds, err := strconv.Atoi(r.Header.Get(agentAudioSecondsHeader))
+	if err != nil || seconds < 1 || seconds > maxReportedAudioSeconds {
+		return uuid.Nil, 0, false
+	}
+	return connection, seconds, true
+}
+
+// nothingNewToCount reports whether the Agent named its connection without a
+// total: nothing was used since its last report, so the allowance needs no
+// new look. A first check and an older Agent never do this.
+func nothingNewToCount(r *http.Request) bool {
+	connection, err := uuid.Parse(r.Header.Get(agentConnectionHeader))
+	return err == nil && connection != uuid.Nil && r.Header.Get(agentAudioSecondsHeader) == ""
 }
 
 type agentAuthorizeRequest struct {
@@ -41,6 +76,12 @@ type agentAuthorizeRequest struct {
 type agentAuthorizeResponse struct {
 	Active bool   `json:"active"`
 	Reason string `json:"reason,omitempty"`
+}
+
+func (a api) warnQuota(r *http.Request, stage string) {
+	if a.logger != nil {
+		a.logger.Warn("usage allowance step failed", "request_id", RequestIDFromContext(r.Context()), "stage", stage)
+	}
 }
 
 // agentServiceAuth rejects every request that does not present the exact
@@ -84,9 +125,35 @@ func (a api) agentSessionAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	_, err := a.sessionAuthorizer.AuthorizeTranslationSession(r.Context(), request.Token, a.now())
+	// Record first: the last report of a turn may arrive after the client
+	// already ended the session, and it still counts. Metering problems never
+	// interrupt a translation.
+	connection, seconds, reported := reportedAudio(r)
+	if reported {
+		if err := a.sessionAuthorizer.RecordSessionAudio(r.Context(), request.Token, connection, seconds, a.now()); err != nil && !errors.Is(err, domain.ErrUnauthorized) {
+			a.warnQuota(r, "record session audio")
+		}
+	}
+	claims, err := a.sessionAuthorizer.AuthorizeTranslationSession(r.Context(), request.Token, a.now())
+	if err == nil && !nothingNewToCount(r) {
+		quotaErr := a.sessionAuthorizer.CheckRunningQuota(r.Context(), claims, a.now())
+		if errors.Is(quotaErr, domain.ErrQuotaExhausted) {
+			writeJSON(w, http.StatusOK, agentAuthorizeResponse{Active: false, Reason: string(domain.TerminationQuotaExhausted)})
+			return
+		}
+		if quotaErr != nil {
+			a.warnQuota(r, "check running allowance")
+		}
+	}
 	if err == nil {
 		writeJSON(w, http.StatusOK, agentAuthorizeResponse{Active: true})
+		return
+	}
+	if errors.Is(err, domain.ErrStoreUnavailable) {
+		// Non-200 makes the Agent treat Cloud as unreachable (bounded
+		// tolerance, then fail closed) rather than as a final denial.
+		w.Header().Set("Retry-After", "1")
+		writeError(w, r, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 	var terminated domain.TerminatedTranslationSessionError

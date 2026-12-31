@@ -1,0 +1,88 @@
+name: Backend CI
+
+on:
+  push:
+    paths:
+      - 'cloud-api/**'
+      - 'agent/**'
+      - 'migrations/**'
+      - 'scripts/ops/**'
+      - '.github/workflows/backend-ci.yml'
+  pull_request:
+    paths:
+      - 'cloud-api/**'
+      - 'agent/**'
+      - 'migrations/**'
+      - 'scripts/ops/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The realtime translator. Pure unit tests (no network, no provider keys);
+  # -race because every session runs reader, writer, governance and upstream
+  # goroutines against shared state.
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: Unit tests (race detector)
+        run: go test -race ./...
+
+  cloud-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: cloud
+          POSTGRES_USER: cloud
+          POSTGRES_PASSWORD: cloud-dev-only
+        # Same isolated loopback listener the integration tests insist on.
+        ports:
+          - 127.0.0.1:15432:5432
+        options: >-
+          --health-cmd "pg_isready -U cloud -d cloud"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: cloud-api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cloud-api/go.mod
+          cache-dependency-path: cloud-api/go.sum
+      - name: go vet
+        run: go vet ./... && go vet -tags=integration ./integration
+      - name: Unit tests
+        run: go test ./...
+      - name: PostgreSQL integration tests
+        env:
+          CLOUD_API_TEST_DATABASE_URL: postgres://cloud:cloud-dev-only@127.0.0.1:15432/cloud?sslmode=disable
+        shell: bash
+        run: go test -tags=integration -p 1 -count=1 -v ./integration ./internal/migrate 2>&1 | tee integration.log | grep -E '^(--- |FAIL|ok|PASS)|_test.go:'
+
+  # The alert script, with stand-ins for the network and the journal. The backup
+  # script needs PostgreSQL 17 tools: run scripts/ops/test-db-backup.sh by hand.
+  ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alert script
+        run: bash -n scripts/ops/db-backup.sh && bash scripts/ops/test-health-check.sh

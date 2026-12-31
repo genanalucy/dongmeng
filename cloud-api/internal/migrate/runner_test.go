@@ -101,7 +101,7 @@ func TestRepositoryMigrationsClassifyConcurrentIndexOutsideTransaction(t *testin
 	if err != nil {
 		t.Fatalf("discover repository migrations: %v", err)
 	}
-	versions := []string{"000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "000010", "000011", "000012", "000013", "000014"}
+	versions := []string{"000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "000010", "000011", "000012", "000013", "000014", "000015", "000016", "000017", "000018", "000019", "000020", "000021", "000022", "000023", "000024", "000025", "000026", "000027", "000028", "000029"}
 	if len(migrations) != len(versions) {
 		t.Fatalf("migration count = %d, want %d", len(migrations), len(versions))
 	}
@@ -386,8 +386,12 @@ func TestRunRecordsRepositoryChecksumsIsIdempotentAndFailsBeforeLaterMigration(t
 	if err := conn.QueryRow(ctx, "SELECT count(*) FROM "+ledger).Scan(&count); err != nil {
 		t.Fatal("count repository migration ledger")
 	}
-	if count != 14 {
-		t.Fatalf("ledger count = %d, want 14", count)
+	files, err := filepath.Glob(filepath.Join(config.Directory, "*.up.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatal("list repository migrations")
+	}
+	if count != len(files) {
+		t.Fatalf("ledger count = %d, want %d", count, len(files))
 	}
 	var valid bool
 	if err := conn.QueryRow(ctx, `SELECT i.indisvalid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='refresh_tokens_expiry_idx'`, schema).Scan(&valid); err != nil {
@@ -506,7 +510,15 @@ func TestRunSerializesAndRecoversDedicatedPostgresMigrations(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, config) }()
-	waitForMigrationLockWaiter(t, ctx, conn)
+	select {
+	case err := <-done:
+		t.Fatalf("runner did not wait for the lock: %v", err)
+	case <-time.After(3 * migrationLockRetry):
+	}
+	var applied bool
+	if err := conn.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", schema+".events").Scan(&applied); err != nil || applied {
+		t.Fatalf("applied without the lock = %v, %v", applied, err)
+	}
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_unlock($1)", migrationAdvisoryLock); err != nil {
 		t.Fatal("release migration advisory lock")
 	}
@@ -518,27 +530,83 @@ func TestRunSerializesAndRecoversDedicatedPostgresMigrations(t *testing.T) {
 	}
 }
 
-func waitForMigrationLockWaiter(t *testing.T, ctx context.Context, conn *pgx.Conn) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		var waiters int
-		err := conn.QueryRow(ctx, `
-SELECT count(*)
-FROM pg_catalog.pg_locks
-WHERE locktype = 'advisory'
-  AND classid::bigint = $1 / 4294967296
-  AND objid::bigint = $1 % 4294967296
-  AND granted = false`, migrationAdvisoryLock).Scan(&waiters)
-		if err != nil {
-			t.Fatal("observe migration advisory lock waiter")
-		}
-		if waiters > 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+// A backup or a long report can hold a table for minutes. The migration waits
+// for it, but must not make everyone else wait with it.
+func TestRunDoesNotBlockQueriesWhileItWaitsForABusyTable(t *testing.T) {
+	dsn := isolatedTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, schema := openMigrationTestSchema(t, ctx, dsn)
+	table := schema + ".events"
+	if err := Run(ctx, Config{DatabaseURL: dsn, Schema: schema, Directory: writeMigrations(t, map[string]string{
+		"000001_events.up.sql": "CREATE TABLE events(id integer);\n",
+	})}); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("runner never reached migration advisory lock wait")
+	config := Config{DatabaseURL: dsn, Schema: schema, Directory: writeMigrations(t, map[string]string{
+		"000001_events.up.sql": "CREATE TABLE events(id integer);\n",
+		"000002_name.up.sql":   "BEGIN;\nALTER TABLE events ADD COLUMN name text;\nCOMMIT;\n",
+	})}
+	backup, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal("begin the long reader")
+	}
+	if _, err := backup.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS SHARE MODE"); err != nil {
+		t.Fatal("hold the table")
+	}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, config) }()
+	client, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal("connect the second client")
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+	// Long enough to meet the migration both waiting and pausing.
+	var slowest time.Duration
+	for started := time.Now(); time.Since(started) < 2*(migrationTableLockWait+migrationTableLockPause); time.Sleep(100 * time.Millisecond) {
+		asked := time.Now()
+		if _, err := client.Exec(ctx, "INSERT INTO "+table+"(id) VALUES (1)"); err != nil {
+			t.Fatal("a client could not write while the migration waited")
+		}
+		slowest = max(slowest, time.Since(asked))
+	}
+	if slowest > migrationTableLockWait+time.Second {
+		t.Fatalf("a client waited %v behind the migration", slowest)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the migration did not wait for the table: %v", err)
+	default:
+	}
+	if err := backup.Rollback(ctx); err != nil {
+		t.Fatal("release the table")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("migration failed after the table was free: %v", err)
+	}
+	if _, err := client.Exec(ctx, "SELECT name FROM "+table+" LIMIT 1"); err != nil {
+		t.Fatal("the column is missing")
+	}
+}
+
+// Runners that start together must all succeed, although the repository's
+// migrations build indexes concurrently.
+func TestRunnersThatStartTogetherAllSucceed(t *testing.T) {
+	dsn := isolatedTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, schema := openMigrationTestSchema(t, ctx, dsn)
+	config := Config{DatabaseURL: dsn, Directory: repositoryMigrationDirectory(t), Schema: schema}
+	const runners = 3
+	done := make(chan error, runners)
+	for range runners {
+		go func() { done <- Run(ctx, config) }()
+	}
+	for range runners {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 func TestRunRejectsExistingSchemaWithEmptyLedger(t *testing.T) {
@@ -720,6 +788,23 @@ func writeMigrations(t *testing.T, files map[string]string) string {
 		}
 	}
 	return directory
+}
+
+func TestVerifyAppliedIgnoresOnlyLineEndings(t *testing.T) {
+	const lf, crlf = "BEGIN;\nSELECT 1;\nCOMMIT;\n", "BEGIN;\r\nSELECT 1;\r\nCOMMIT;\r\n"
+	for _, onDisk := range []string{lf, crlf} {
+		migrations := []migration{{Version: "000001", SQL: onDisk, Checksum: sqlChecksum(onDisk)}}
+		for _, applied := range []string{lf, crlf} {
+			if err := verifyApplied(migrations, map[string]string{"000001": sqlChecksum(applied)}); err != nil {
+				t.Errorf("same migration with other line endings refused: %v", err)
+			}
+		}
+		for _, changed := range []string{"BEGIN;\nSELECT 2;\nCOMMIT;\n", "BEGIN;\nSELECT 1; \nCOMMIT;\n", strings.TrimSuffix(lf, "\n")} {
+			if err := verifyApplied(migrations, map[string]string{"000001": sqlChecksum(changed)}); err == nil {
+				t.Errorf("changed migration %q accepted", changed)
+			}
+		}
+	}
 }
 
 func TestRunRequiresAnExplicitDatabaseURL(t *testing.T) {

@@ -65,12 +65,11 @@ func (p *Postgres) chargeCaptchaWindow(ctx context.Context, keyType string, keyH
 	}
 	var windowStart time.Time
 	err := p.tx(ctx, func(t pgx.Tx) error {
-		if err := cleanupWindowedRateLimits(ctx, t, "captcha_rate_limits", now); err != nil {
+		var err error
+		if windowStart, err = updateWindowedRateLimit(ctx, t, "captcha_rate_limits", keyType, keyHash, maximum, now); err != nil {
 			return err
 		}
-		var err error
-		windowStart, err = updateWindowedRateLimit(ctx, t, "captcha_rate_limits", keyType, keyHash, maximum, now)
-		return err
+		return cleanupWindowedRateLimits(ctx, t, "captcha_rate_limits", now)
 	})
 	if errors.Is(err, domain.ErrRateLimited) {
 		return domain.RateLimitedError{RetryAfterSeconds: captchaWindowRetryAfter(windowStart, now)}
@@ -99,9 +98,11 @@ func updateRegistrationRateLimit(ctx context.Context, t pgx.Tx, keyType string, 
 }
 
 // cleanupWindowedRateLimits performs bounded, idempotent cleanup of expired
-// fixed-window buckets before any bucket update in the same transaction.
+// fixed-window buckets. It never waits, but it locks other people's buckets, so
+// it belongs at the end of a transaction: one that still waits for a bucket of
+// its own afterwards can deadlock with another doing the same.
 func cleanupWindowedRateLimits(ctx context.Context, t pgx.Tx, table string, now time.Time) error {
-	_, err := t.Exec(ctx, `DELETE FROM `+table+` WHERE (key_type,key_hash) IN (SELECT key_type,key_hash FROM `+table+` WHERE window_started_at <= $1::timestamptz - interval '1 hour' ORDER BY window_started_at LIMIT 100)`, now.UTC())
+	_, err := t.Exec(ctx, `DELETE FROM `+table+` WHERE (key_type,key_hash) IN (SELECT key_type,key_hash FROM `+table+` WHERE window_started_at <= $1::timestamptz - interval '1 hour' ORDER BY window_started_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, now.UTC())
 	return storeErr(err)
 }
 

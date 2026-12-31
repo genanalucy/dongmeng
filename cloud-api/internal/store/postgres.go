@@ -9,7 +9,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const applicationName = "dngmeng-cloud-api"
+const (
+	applicationName = "dngmeng-cloud-api"
+	// defaultStatementTimeout ends a statement that hangs or waits for a lock
+	// this long. Without it every request behind a stuck one keeps its
+	// connection until the pool is empty. The slowest regular statements take
+	// well under a second; statement_timeout in the database URL overrides it.
+	defaultStatementTimeout = "10s"
+)
 
 // Postgres wraps the application connection pool. Connection strings and
 // driver errors must not be returned directly to HTTP clients or logged.
@@ -39,6 +46,9 @@ func Open(ctx context.Context, databaseURL string) (*Postgres, error) {
 	}
 	poolConfig.ConnConfig.RuntimeParams["application_name"] = applicationName
 	poolConfig.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	if poolConfig.ConnConfig.RuntimeParams["statement_timeout"] == "" {
+		poolConfig.ConnConfig.RuntimeParams["statement_timeout"] = defaultStatementTimeout
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {

@@ -25,17 +25,24 @@ func ErrorLogID(err error) string {
 	return ""
 }
 
+// What a client wants to get back.
+const (
+	ModeSpeech    = "s2s" // subtitles and the spoken translation
+	ModeSubtitles = "s2t" // subtitles only
+)
+
 // StartRequest is the validated Browser-to-Agent session configuration.
 type StartRequest struct {
-	SessionID          string
-	Mode               string
-	SourceLanguage     string
-	TargetLanguage     string
-	TargetAudioFormat  string
-	TargetAudioRate    int
-	Provider           string
-	CandidateLanguages []string
-	Voice              string
+	SessionID              string
+	Mode                   string
+	SourceLanguage         string
+	TargetLanguage         string
+	TargetAudioFormat      string
+	TargetAudioRate        int
+	Provider               string
+	CandidateLanguages     []string
+	Voice                  string
+	SupportsCompletedTurns bool
 }
 
 // Client starts an AST session. A production codec is deliberately absent until
@@ -49,6 +56,17 @@ type Session interface {
 	SendAudio(context.Context, []byte) error
 	Finish(context.Context) error
 	Close() error
+}
+
+// Usage is what a session cost at the provider, in the provider's own units.
+type Usage struct {
+	Connections                                  int
+	AudioInTokens, AudioOutTokens, TextOutTokens int64
+}
+
+// UsageReporter is a Session whose provider tells what it used.
+type UsageReporter interface {
+	Usage() Usage
 }
 
 // EventSink accepts events to be serialized to a browser by the server.
@@ -69,7 +87,15 @@ type Event struct {
 	SegmentID      int64  `json:"segmentId,omitempty"`
 	TargetLanguage string `json:"targetLanguage,omitempty"`
 	Binary         []byte `json:"-"`
+	// ReplyID groups the text and the voice of one translated sentence, when
+	// the provider names it. It stays inside the agent.
+	ReplyID        string `json:"-"`
 	UpstreamStatus int32  `json:"-"`
+	// UpstreamCode is the provider's own error code, for the log only.
+	UpstreamCode   string `json:"-"`
+	CompletionID   string `json:"completionId,omitempty"`
+	SourceText     string `json:"sourceText,omitempty"`
+	TranslatedText string `json:"translatedText,omitempty"`
 }
 
 // UnavailableClient is the explicit safe default. It never claims the AST

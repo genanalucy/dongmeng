@@ -42,7 +42,7 @@ func TestAuthorizeSendsOnlyTheToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision, err := client.Authorize(context.Background(), "header.payload.signature")
+	decision, err := client.Authorize(context.Background(), "header.payload.signature", Audio{})
 	if err != nil || !decision.Active {
 		t.Fatalf("Authorize() = %#v, %v", decision, err)
 	}
@@ -74,7 +74,7 @@ func TestAuthorizeMapsTerminalReasons(t *testing.T) {
 	}
 	for _, test := range tests {
 		client, _ := decisionServer(t, test.responseBody)
-		decision, err := client.Authorize(context.Background(), "a.b.c")
+		decision, err := client.Authorize(context.Background(), "a.b.c", Audio{})
 		if err != nil || decision.Active != test.active || decision.Reason != test.reason {
 			t.Fatalf("Authorize(%s) = %#v, %v", test.responseBody, decision, err)
 		}
@@ -108,7 +108,7 @@ func TestAuthorizeTreatsEndpointProblemsAsUnavailable(t *testing.T) {
 			server := httptest.NewServer(test.handler)
 			defer server.Close()
 			client.endpoint = server.URL
-			decision, err := client.Authorize(context.Background(), "a.b.c")
+			decision, err := client.Authorize(context.Background(), "a.b.c", Audio{})
 			if decision.Active || decision.Reason != "" || !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("Authorize() = %#v, %v", decision, err)
 			}
@@ -129,7 +129,7 @@ func TestAuthorizeDeadlineIsBoundedAndUnavailable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	decision, err := client.Authorize(ctx, "a.b.c")
+	decision, err := client.Authorize(ctx, "a.b.c", Audio{})
 	if decision.Active || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Authorize() = %#v, %v", decision, err)
 	}
@@ -143,7 +143,7 @@ func TestAuthorizeRejectsUnreachableEndpointWithoutDenying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision, err := client.Authorize(context.Background(), "a.b.c")
+	decision, err := client.Authorize(context.Background(), "a.b.c", Audio{})
 	if decision.Active || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Authorize() = %#v, %v", decision, err)
 	}
@@ -170,5 +170,32 @@ func TestNewClientValidatesInputs(t *testing.T) {
 	}
 	if _, err := NewClient(validURL, testServiceToken, nil); err != nil {
 		t.Fatalf("valid configuration rejected: %v", err)
+	}
+}
+
+func TestAuthorizeReportsAudioInHeaders(t *testing.T) {
+	var headers []http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = append(headers, r.Header.Clone())
+		_, _ = w.Write([]byte(`{"active":false,"reason":"quota_exhausted"}`))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, strings.Repeat("k", MinimumServiceTokenBytes), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, audio := range []Audio{{ConnectionID: "c1", Seconds: 42}, {ConnectionID: "c1"}, {}} {
+		if decision, err := client.Authorize(context.Background(), "a.b.c", audio); err != nil || decision.Active || decision.Reason != ReasonQuotaExhausted {
+			t.Fatalf("Authorize() = %#v, %v", decision, err)
+		}
+	}
+	if headers[0].Get(connectionHeader) != "c1" || headers[0].Get(audioSecondsHeader) != "42" {
+		t.Fatalf("headers = %v", headers[0])
+	}
+	if headers[1].Get(connectionHeader) != "c1" || len(headers[1].Values(audioSecondsHeader)) != 0 {
+		t.Fatalf("a check with nothing new sent %v, want the connection alone", headers[1])
+	}
+	if len(headers[2].Values(connectionHeader)) != 0 || len(headers[2].Values(audioSecondsHeader)) != 0 {
+		t.Fatalf("the first check sent audio headers: %v", headers[2])
 	}
 }

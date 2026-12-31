@@ -38,7 +38,7 @@ func (p *Postgres) RevokeTranslationSessionByAdmin(ctx context.Context, admin, u
 		if err := lockUserSessionArbitration(ctx, t, user); err != nil {
 			return err
 		}
-		tag, err := t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=$3,termination_reason=$4 WHERE id=$1 AND user_id=$2 AND ended_at IS NULL AND revoked_at IS NULL`, sessionID, user, now.UTC(), string(domain.TerminationRevoked))
+		tag, err := t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=GREATEST($3::timestamptz,created_at),termination_reason=$4 WHERE id=$1 AND user_id=$2 AND ended_at IS NULL AND revoked_at IS NULL`, sessionID, user, now.UTC(), string(domain.TerminationRevoked))
 		if err != nil {
 			return storeErr(err)
 		}
@@ -73,7 +73,7 @@ func (p *Postgres) RevokeEntitlementByAdmin(ctx context.Context, admin, user, id
 		if err := lockUserSessionArbitration(ctx, t, user); err != nil {
 			return err
 		}
-		tag, err := t.Exec(ctx, `UPDATE entitlements SET revoked_at=COALESCE(revoked_at,$3) WHERE id=$1 AND user_id=$2`, id, user, now.UTC())
+		tag, err := t.Exec(ctx, `UPDATE entitlements SET revoked_at=COALESCE(revoked_at,GREATEST($3::timestamptz,created_at)) WHERE id=$1 AND user_id=$2`, id, user, now.UTC())
 		if err != nil {
 			return err
 		}
@@ -82,7 +82,7 @@ func (p *Postgres) RevokeEntitlementByAdmin(ctx context.Context, admin, user, id
 		}
 		// The revoked entitlement's still-active sessions terminate in the same
 		// transaction with the entitlement-revocation reason.
-		if _, err := t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,$4), termination_reason=COALESCE(termination_reason,$5) WHERE user_id=$1 AND entitlement_id=$2 AND expires_at>$3 AND ended_at IS NULL AND revoked_at IS NULL`, user, id, now.UTC(), now.UTC(), string(domain.TerminationEntitlementRevoked)); err != nil {
+		if _, err := t.Exec(ctx, `UPDATE translation_sessions SET revoked_at=COALESCE(revoked_at,GREATEST($4::timestamptz,created_at)), termination_reason=COALESCE(termination_reason,$5) WHERE user_id=$1 AND entitlement_id=$2 AND expires_at>$3 AND ended_at IS NULL AND revoked_at IS NULL`, user, id, now.UTC(), now.UTC(), string(domain.TerminationEntitlementRevoked)); err != nil {
 			return err
 		}
 		_, err = t.Exec(ctx, `INSERT INTO audit_logs(admin_id,action,target_type,target_id,metadata) VALUES($1,'entitlement.revoke','entitlement',$2,jsonb_build_object('user_id',$3::uuid))`, admin, id, user)

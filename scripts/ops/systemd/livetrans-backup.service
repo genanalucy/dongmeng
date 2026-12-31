@@ -1,0 +1,18 @@
+[Unit]
+Description=LiveTrans database backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/livetrans-ops.env
+ExecStart=/opt/dngmeng/ops/db-backup.sh backup
+TimeoutStartSec=1h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/dngmeng/backups

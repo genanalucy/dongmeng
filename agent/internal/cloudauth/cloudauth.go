@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -27,6 +28,7 @@ const (
 	ReasonEntitlementRevoked = "entitlement_revoked"
 	ReasonUserDisabled       = "user_disabled"
 	ReasonExpired            = "expired"
+	ReasonQuotaExhausted     = "quota_exhausted"
 )
 
 // MinimumServiceTokenBytes matches the Cloud deployment contract for the
@@ -48,6 +50,21 @@ type Decision struct {
 	Active bool
 	Reason string
 }
+
+// Audio is the speech one Agent connection has streamed to the provider so
+// far. Seconds is a running total, so repeating a report is harmless; zero
+// means there is nothing new to count since the last report.
+type Audio struct {
+	ConnectionID string
+	Seconds      int
+}
+
+// The audio total travels in headers because a Cloud that predates it rejects
+// unknown body fields but ignores unknown headers.
+const (
+	connectionHeader   = "X-LiveTrans-Connection-ID"
+	audioSecondsHeader = "X-LiveTrans-Audio-Seconds"
+)
 
 // Client is an immutable HTTP client for the internal Cloud authorization
 // endpoint. It is safe for concurrent use.
@@ -92,9 +109,9 @@ type authorizeResponse struct {
 }
 
 // Authorize asks the Cloud whether sessionToken is still authorized. The
-// token itself is the only identity input. The caller bounds the call with
-// ctx; exceeding the deadline returns an error wrapping ErrUnavailable.
-func (c *Client) Authorize(ctx context.Context, sessionToken string) (Decision, error) {
+// token itself is the only identity input; audio is only metered. The caller
+// bounds the call with ctx; exceeding the deadline returns an error wrapping ErrUnavailable.
+func (c *Client) Authorize(ctx context.Context, sessionToken string, audio Audio) (Decision, error) {
 	if c == nil || strings.TrimSpace(sessionToken) == "" {
 		return Decision{}, fmt.Errorf("%w: no session token to authorize", ErrUnavailable)
 	}
@@ -108,6 +125,12 @@ func (c *Client) Authorize(ctx context.Context, sessionToken string) (Decision, 
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+c.serviceToken)
+	if audio.ConnectionID != "" {
+		request.Header.Set(connectionHeader, audio.ConnectionID)
+		if audio.Seconds > 0 {
+			request.Header.Set(audioSecondsHeader, strconv.Itoa(audio.Seconds))
+		}
+	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -141,7 +164,7 @@ func (c *Client) Authorize(ctx context.Context, sessionToken string) (Decision, 
 
 func safeTerminationReason(reason string) bool {
 	switch reason {
-	case ReasonEnded, ReasonRevoked, ReasonReplacedByDevice, ReasonEntitlementRevoked, ReasonUserDisabled, ReasonExpired:
+	case ReasonEnded, ReasonRevoked, ReasonReplacedByDevice, ReasonEntitlementRevoked, ReasonUserDisabled, ReasonExpired, ReasonQuotaExhausted:
 		return true
 	default:
 		return false

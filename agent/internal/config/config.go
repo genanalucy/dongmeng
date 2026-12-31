@@ -17,12 +17,16 @@ const DefaultResourceID = "volc.service_type.10053"
 // Config contains upstream configuration loaded from the local environment.
 // Credentials are passed only to their respective client constructors and never logged.
 type Config struct {
-	APIKey          string
-	AppID           string
-	AccessToken     string
-	ResourceID      string
-	DashScopeAPIKey string
-	QwenAPIHost     string
+	APIKey              string
+	AppID               string
+	AccessToken         string
+	ResourceID          string
+	DashScopeAPIKey     string
+	QwenAPIHost         string
+	TranslationProvider string
+	// QwenKeepConnections lets the turns of one conversation share provider
+	// connections instead of opening one each. Off unless set to true.
+	QwenKeepConnections bool
 }
 
 // SessionAuth contains the caller-supplied trust contract for translation-session
@@ -91,12 +95,33 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		APIKey:          getenv("VOLCENGINE_API_KEY"),
-		AppID:           getenv("VOLCENGINE_APP_ID"),
-		AccessToken:     getenv("VOLCENGINE_ACCESS_TOKEN"),
-		ResourceID:      getenv("VOLCENGINE_RESOURCE_ID"),
-		DashScopeAPIKey: getenv("DASHSCOPE_API_KEY"),
-		QwenAPIHost:     getenv("QWEN_API_HOST"),
+		APIKey:              getenv("VOLCENGINE_API_KEY"),
+		AppID:               getenv("VOLCENGINE_APP_ID"),
+		AccessToken:         getenv("VOLCENGINE_ACCESS_TOKEN"),
+		ResourceID:          getenv("VOLCENGINE_RESOURCE_ID"),
+		DashScopeAPIKey:     getenv("DASHSCOPE_API_KEY"),
+		QwenAPIHost:         getenv("QWEN_API_HOST"),
+		TranslationProvider: strings.TrimSpace(getenv("TRANSLATION_PROVIDER")),
+	}
+	if cfg.TranslationProvider == "" {
+		cfg.TranslationProvider = "volcengine"
+	}
+	if cfg.TranslationProvider != "volcengine" && cfg.TranslationProvider != "qwen" {
+		return Config{}, errors.New("unsupported translation provider")
+	}
+	if cfg.TranslationProvider == "qwen" {
+		parsed, err := url.Parse("https://" + cfg.QwenAPIHost)
+		if err != nil || parsed.Hostname() == "" || parsed.Host != cfg.QwenAPIHost || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || cfg.DashScopeAPIKey == "" {
+			return Config{}, errors.New("incomplete Qwen authentication or endpoint configuration")
+		}
+		switch strings.TrimSpace(getenv("QWEN_KEEP_CONNECTIONS")) {
+		case "", "false":
+		case "true":
+			cfg.QwenKeepConnections = true
+		default:
+			return Config{}, errors.New("QWEN_KEEP_CONNECTIONS must be true or false")
+		}
+		return cfg, nil
 	}
 	if cfg.ResourceID == "" {
 		cfg.ResourceID = DefaultResourceID
@@ -113,13 +138,25 @@ func Load(getenv func(string) string) (Config, error) {
 		return cfg, nil
 	case hasLegacyPair:
 		return cfg, nil
-	case cfg.DashScopeAPIKey != "" && cfg.QwenAPIHost != "":
-		return cfg, nil
 	case hasLegacyPart:
 		return Config{}, errors.New("invalid legacy Volcengine authentication configuration: both App ID and access token are required")
 	default:
 		return Config{}, fmt.Errorf("missing Volcengine authentication configuration")
 	}
+}
+
+// LoadMaxActive reads how many devices may translate at the same time. Missing
+// or 0 means no limit.
+func LoadMaxActive(getenv func(string) string) (int, error) {
+	raw := strings.TrimSpace(getenv("TRANSLATION_MAX_ACTIVE"))
+	if raw == "" {
+		return 0, nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < 0 {
+		return 0, errors.New("invalid translation limit")
+	}
+	return limit, nil
 }
 
 // LoadSessionAuth reads session authorization through the supplied lookup only.

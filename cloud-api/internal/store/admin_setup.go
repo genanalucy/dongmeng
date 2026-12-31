@@ -56,7 +56,7 @@ func (p *Postgres) CompleteAdminSetup(ctx context.Context, x domain.AdminSetupPa
 		}
 		// Select prior admins before inserting the replacement, so the new
 		// account cannot be disabled or have its future refresh sessions revoked.
-		if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,$1) WHERE user_id IN (SELECT id FROM users WHERE role='admin') AND revoked_at IS NULL`, x.Now.UTC()); err != nil {
+		if _, err := t.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,GREATEST($1::timestamptz,created_at)) WHERE user_id IN (SELECT id FROM users WHERE role='admin') AND revoked_at IS NULL`, x.Now.UTC()); err != nil {
 			return err
 		}
 		// Release every old administrator identity before inserting the new

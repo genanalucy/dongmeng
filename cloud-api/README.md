@@ -61,3 +61,34 @@ manually mark unknown migrations as applied.
 `docker compose up` runs the same runner after PostgreSQL becomes healthy and
 before starting `cloud-api`. The published PostgreSQL host mapping remains
 `127.0.0.1:15432:5432`.
+
+## Cloud copies of recordings (optional)
+
+Off by default. The server then exposes no recording routes and stores no audio.
+API.md documents the routes.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RECORDINGS_ENABLED` | `false` | Mounts the routes. Requires `HISTORY_ENABLED=true` with its key |
+| `RECORDINGS_DIR` | none | Absolute path of an existing directory the service can write to |
+| `RECORDINGS_MAX_BYTES` | `104857600` (100 MiB) | Largest single recording, about 7 hours at 14 MB per hour |
+| `RECORDINGS_USER_MAX_BYTES` | `2147483648` (2 GiB) | Total per user, about 150 hours |
+
+With recordings enabled, a missing or unwritable directory, disabled history, or
+invalid limits stop startup.
+
+- Apply migration `000022_history_recordings` before starting this version, even
+  with recordings disabled: deleting a session or account uses its table.
+- Create the directory with mode `0700`, owned by the service user, on a volume
+  sized for the expected users. There is no limit across all users.
+- Files are encrypted under `HISTORY_ROOT_KEY`; losing that key loses the audio.
+  The directory and the database belong together: back up and restore both.
+- A reverse proxy must allow request bodies of `RECORDINGS_MAX_BYTES` and
+  transfers of up to an hour.
+- Several instances must share one directory.
+- After switching the feature off, deletions still mark recordings as deleted,
+  but the files stay until it is on again. To retire it, delete the directory.
+
+## Usage allowances
+
+Off by default. `QUOTA_ENABLED=true` turns monthly speech allowances on. `PLAN_CREDITS` is the one place that sets what a Credit is worth and what each plan includes, for example `seconds=60,pro=300,max=600`; anything left out keeps its default (`seconds=60,free=30,trial=30,package=180,pro=300,max=600`), and `0` means no limit. The server enforces it and `GET /api/v1/plans` shows it to apps, so a change needs a restart and no new app build. Usage is stored in seconds: changing `seconds` changes how past usage is shown and how long everybody can talk, so change the plans with it. A new value applies at once, to the running month too. `free` is only shown, never enforced. The earlier `QUOTA_MONTHLY_MINUTES` stops startup. Apply migration `000023_session_audio` before deploying this version even with allowances off, because the Agent reports speech seconds either way. A trial gets its number once, the other plans every month. Only speech actually sent to the translator counts.

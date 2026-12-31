@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -160,6 +162,70 @@ func TestAdminSetupMigrationGrantsRuntimeOnlyChallengeConsumption(t *testing.T) 
 		if granted != expected {
 			t.Fatalf("runtime %s privilege = %v, want %v", privilege, granted, expected)
 		}
+	}
+}
+
+// The server signs in to PostgreSQL with a restricted role. Everything here runs
+// as the owner, so a table that a migration forgets to grant works in every
+// other test and fails only once it is deployed.
+func TestMigrationsGrantTheirNewTablesToTheRuntimeRole(t *testing.T) {
+	baseDSN := isolatedPostgresTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, baseDSN)
+	if err != nil {
+		t.Fatal("open permission test pool")
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='dngmeng_cloud_api') THEN CREATE ROLE dngmeng_cloud_api NOLOGIN; END IF; END $$`); err != nil {
+		t.Skipf("create isolated runtime role: %v", err)
+	}
+	schema := "runtime_permissions_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal("create permission test schema")
+	}
+	defer func() { _, _ = pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`) }()
+
+	// The live database is at 000015; its tables were granted by hand.
+	const live = "000015"
+	upToLive := t.TempDir()
+	files, err := filepath.Glob(filepath.Join(repositoryMigrationDirectory(t), "*.up.sql"))
+	if err != nil {
+		t.Fatal("list repository migrations")
+	}
+	for _, file := range files {
+		if filepath.Base(file)[:len(live)] > live {
+			continue
+		}
+		contents, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal("read repository migration")
+		}
+		if err := os.WriteFile(filepath.Join(upToLive, filepath.Base(file)), contents, 0o600); err != nil {
+			t.Fatal("copy repository migration")
+		}
+	}
+	if err := migrate.Run(ctx, migrate.Config{DatabaseURL: baseDSN, Directory: upToLive, Schema: schema}); err != nil {
+		t.Fatalf("migrate to the live version: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA `+schema+` TO dngmeng_cloud_api`); err != nil {
+		t.Fatal("grant the live tables")
+	}
+	if err := migrate.Run(ctx, migrate.Config{DatabaseURL: baseDSN, Directory: repositoryMigrationDirectory(t), Schema: schema}); err != nil {
+		t.Fatalf("migrate from the live version: %v", err)
+	}
+	var tables int
+	var missing []string
+	if err := pool.QueryRow(ctx, `
+		SELECT count(DISTINCT tablename),
+		       COALESCE(array_agg(tablename || ' ' || privilege ORDER BY tablename, privilege)
+		           FILTER (WHERE NOT has_table_privilege('dngmeng_cloud_api', format('%I.%I', schemaname, tablename), privilege)), '{}')
+		FROM pg_tables CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS privilege
+		WHERE schemaname = $1`, schema).Scan(&tables, &missing); err != nil {
+		t.Fatal("inspect runtime privileges")
+	}
+	if tables < 30 || len(missing) != 0 {
+		t.Fatalf("%d tables, the runtime role lacks %v", tables, missing)
 	}
 }
 
