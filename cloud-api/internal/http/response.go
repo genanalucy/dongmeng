@@ -44,6 +44,11 @@ func failureKind(err error) []any {
 }
 
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	if failure, ok := value.(errorResponse); ok {
+		if writer := loggedBy(w); writer != nil {
+			writer.code = failure.Error
+		}
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)

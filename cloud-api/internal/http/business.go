@@ -673,6 +673,7 @@ func (a api) login(w http.ResponseWriter, r *http.Request) {
 	}
 	identifier, e := domain.ParseLoginIdentifier(x.Identifier)
 	if e != nil {
+		logReason(w, "no_such_name")
 		invalidCredentials(w, r)
 		return
 	}
@@ -710,6 +711,11 @@ func (a api) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		reason := "wrong_password"
+		if hash == "" {
+			reason = "no_account"
+		}
+		logReason(w, reason)
 		invalidCredentials(w, r)
 		return
 	}

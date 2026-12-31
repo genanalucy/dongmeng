@@ -68,6 +68,23 @@ SELECT setval(pg_get_serial_sequence('history_changes', 'cursor'), (SELECT COALE
 
 消息里没有用户内容、密钥和地址。整台服务器死机时它自己发不出消息，要靠外面的服务：设 `HEARTBEAT_URL`，那边一段时间没收到就会通知。
 
+## 查「谁连不上、为什么」
+
+Cloud 每个请求一行日志，Agent 每次开始翻译有一行 `event=seat_taken`，都写了是哪个 App：
+
+| 字段 | 内容 |
+| --- | --- |
+| `client` | `ios`、`android`、`web`、`other` |
+| `app_version`、`os` | App 自己在 `User-Agent` 里报的版本和系统；没报就没有 |
+| `code` | 回给 App 的错误（只在出错时有） |
+| `reason` | 登录被拒的真正原因：`wrong_password` 密码不对、`no_account` 没有这个账户、`no_such_name` 填的不是邮箱、手机号或用户名。只进日志，App 收到的还是同一句 |
+
+App 请把 `User-Agent` 设成 `LiveTrans/<版本> (iOS 26.1)` 或 `LiveTrans/<版本> (Android 15)`。日志里没有账户、地址、机型和填写的内容。
+
+```sh
+journalctl -u cloud-api --since "1 hour ago" -o cat | grep '"route":"/api/v1/auth/login"'
+```
+
 ## 同时翻译的上限
 
 Agent 的环境变量 `TRANSLATION_MAX_ACTIVE`：最多几台设备同时翻译。不设或 `0` 就是不限制。

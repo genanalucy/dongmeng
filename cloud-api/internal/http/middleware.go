@@ -83,6 +83,30 @@ type statusWriter struct {
 	http.ResponseWriter
 	status int
 	bytes  int
+	code   string // the error the client was told
+	reason string // more than it was told, for the log only
+}
+
+// loggedBy finds the writer of AccessLog behind w, or nil.
+func loggedBy(w http.ResponseWriter) *statusWriter {
+	for {
+		switch current := w.(type) {
+		case *statusWriter:
+			return current
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = current.Unwrap()
+		default:
+			return nil
+		}
+	}
+}
+
+// logReason notes why a request was refused when the answer does not say. It
+// must be one of a few fixed words, never anything that the client sent.
+func logReason(w http.ResponseWriter, reason string) {
+	if writer := loggedBy(w); writer != nil {
+		writer.reason = reason
+	}
 }
 
 func (w *statusWriter) Unwrap() http.ResponseWriter {
@@ -108,6 +132,7 @@ func (w *statusWriter) Write(value []byte) (int, error) {
 
 // AccessLog records only bounded metadata. It intentionally excludes raw
 // paths, query strings, headers, cookies, bodies, credentials, and client IPs.
+// Of the User-Agent only the app, its version and its system are kept.
 func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,14 +149,21 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 				// Answered checks would bury everything else in the log.
 				level = slog.LevelDebug
 			}
-			logger.Log(r.Context(), level, "http request",
+			attrs := []any{
 				"request_id", RequestIDFromContext(r.Context()),
 				"method", r.Method,
 				"route", route,
 				"status", status,
 				"response_bytes", writer.bytes,
 				"duration_ms", time.Since(started).Milliseconds(),
-			)
+			}
+			client, version, system := clientInfo(r.UserAgent())
+			for _, more := range [][2]string{{"code", writer.code}, {"reason", writer.reason}, {"client", client}, {"app_version", version}, {"os", system}} {
+				if more[1] != "" {
+					attrs = append(attrs, more[0], more[1])
+				}
+			}
+			logger.Log(r.Context(), level, "http request", attrs...)
 		})
 	}
 }
