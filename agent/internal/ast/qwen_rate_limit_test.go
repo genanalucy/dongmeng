@@ -63,3 +63,34 @@ func TestQwenRateLimitHasItsOwnCode(t *testing.T) {
 		})
 	}
 }
+
+// Without the reason nobody can tell an unpaid bill from a wrong key.
+func TestQwenRefusalAtTheDoorNamesItsReason(t *testing.T) {
+	for name, test := range map[string]struct {
+		status           int
+		body, code, want string
+	}{
+		"unpaid":         {http.StatusBadRequest, `{"code":"Arrearage","message":"private detail","request_id":"x"}`, "QWEN_CONNECT_FAILED", "Arrearage"},
+		"wrong key":      {http.StatusUnauthorized, `{"error":{"code":"invalid_api_key","message":"private detail"}}`, "QWEN_CONNECT_FAILED", "invalid_api_key"},
+		"not JSON":       {http.StatusBadGateway, "<html>private detail</html>", "QWEN_CONNECT_FAILED", "HTTP_502"},
+		"a sentence":     {http.StatusForbidden, `{"code":"private detail"}`, "QWEN_CONNECT_FAILED", "HTTP_403"},
+		"a number":       {http.StatusForbidden, `{"code":7}`, "QWEN_CONNECT_FAILED", "HTTP_403"},
+		"nothing at all": {http.StatusForbidden, "", "QWEN_CONNECT_FAILED", "HTTP_403"},
+		"allowance used": {http.StatusTooManyRequests, `{"code":"insufficient_quota"}`, QwenRateLimited, "insufficient_quota"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			client := qwenClient{apiKey: "test", host: strings.TrimPrefix(server.URL, "https://"), httpClient: server.Client()}
+			_, err := client.Start(ctx, StartRequest{TargetLanguage: "en"}, discardSink{})
+			if want := (QwenError{Code: test.code, Upstream: test.want}); err != want {
+				t.Fatalf("error = %#v, want %#v", err, want)
+			}
+		})
+	}
+}

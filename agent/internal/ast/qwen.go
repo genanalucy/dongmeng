@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,22 @@ func qwenSetupError(err error) QwenError {
 		return QwenError{Code: QwenRateLimited}
 	}
 	return QwenError{Code: "QWEN_SESSION_UPDATE_FAILED"}
+}
+
+// qwenRefusal names why Qwen did not open a connection at all, as it does
+// for an unpaid account or a wrong key: its own code, or else the HTTP status.
+func qwenRefusal(response *http.Response) string {
+	if response == nil {
+		return ""
+	}
+	var event qwenEvent
+	if response.Body != nil {
+		_ = json.NewDecoder(response.Body).Decode(&event)
+	}
+	if code := upstreamCode(event.failure().Code); code != "" {
+		return code
+	}
+	return "HTTP_" + strconv.Itoa(response.StatusCode)
 }
 
 type QwenError struct {
@@ -136,9 +153,9 @@ func (c qwenClient) openKept(ctx context.Context, request StartRequest, sink Eve
 	cancel()
 	if err != nil {
 		if response != nil && response.StatusCode == http.StatusTooManyRequests {
-			return nil, QwenError{Code: QwenRateLimited}
+			return nil, QwenError{Code: QwenRateLimited, Upstream: qwenRefusal(response)}
 		}
-		return nil, QwenError{Code: "QWEN_CONNECT_FAILED"}
+		return nil, QwenError{Code: "QWEN_CONNECT_FAILED", Upstream: qwenRefusal(response)}
 	}
 	conn.SetReadLimit(2 << 20)
 	sessionCtx, stop := context.WithCancel(ctx)

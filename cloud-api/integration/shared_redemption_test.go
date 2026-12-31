@@ -91,11 +91,16 @@ func TestSharedRedemptionSameAccountHTTP(t *testing.T) {
 	})
 }
 
+// nextBeijingNewYear is always ahead: the database compares deadlines with its
+// own clock, so a fixed year stops working once it has begun.
+func nextBeijingNewYear() time.Time {
+	beijing := time.FixedZone("Beijing", 8*60*60)
+	return time.Date(time.Now().In(beijing).Year()+1, time.January, 1, 0, 0, 0, 0, beijing).UTC()
+}
+
 func TestSharedRedemptionClaimDeadlineHTTP(t *testing.T) {
 	f := openSharedRedemptionFixture(t)
-	// Beijing 2027-01-01 00:00 is UTC 2026-12-31 16:00. Use the
-	// explicit UTC instant, not the host timezone or wall-clock sleeps.
-	cutoff := time.Date(2026, time.December, 31, 16, 0, 0, 0, time.UTC)
+	cutoff := nextBeijingNewYear()
 	code := f.code(t, true, cutoff)
 	for _, test := range []struct {
 		name string

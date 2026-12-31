@@ -166,6 +166,29 @@ func TestDrainLetsAShortTurnEndByItself(t *testing.T) {
 	}
 }
 
+// Hanging up at once during a restart must not overtake the last event.
+func TestDrainNeverHangsUpBeforeTheLastEvent(t *testing.T) {
+	for range 4 {
+		agent, url := drainFixture(t, &slowProvider{})
+		conns := make([]*websocket.Conn, 60)
+		for i := range conns {
+			conns[i] = speak(t, url, 1)
+		}
+		result := beginDrain(agent, 10*time.Second, 10*time.Second)
+		for _, conn := range conns {
+			finishSpeaking(t, conn)
+		}
+		for _, conn := range conns {
+			if got := rest(t, conn); got != "text audio finished" {
+				t.Fatalf("the client got %q", got)
+			}
+		}
+		if got := <-result; !got.clean {
+			t.Fatalf("drain = %+v", got)
+		}
+	}
+}
+
 func TestDrainFinishesTheSentenceOfALongTranslation(t *testing.T) {
 	provider := &slowProvider{}
 	agent, url := drainFixture(t, provider)

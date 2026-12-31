@@ -59,7 +59,9 @@ SELECT setval(pg_get_serial_sequence('history_changes', 'cursor'), (SELECT COALE
 | 检查什么 | 什么时候报 |
 | --- | --- |
 | Cloud `/readyz`、Agent `/api/health`、公网地址（可选） | 访问不到 |
+| 公网地址的证书 | 不到 14 天就过期。Caddy 平时提前约一个月自动续，走到这一步说明一直没续上，看 `journalctl -u caddy` |
 | Cloud 的 5xx、Agent 的翻译错误 | 5 分钟内 10 次 |
+| 翻译全都失败 | 15 分钟内失败 3 次，中间一句都没翻出来。用的人少时凑不满上面的 10 次，靠这条。有人翻成功一句才算恢复 |
 | 翻译人数到上限、千问的连接次数用完 | 5 分钟内有 1 次 |
 | 两个服务的语言名单 | 不一样。App 会列出开始不了的语言，把 `LIVETRANS_SPEECH_LANGUAGES` 填成一样的再重启 |
 | 硬盘、内存 | 用了 80%、90% |

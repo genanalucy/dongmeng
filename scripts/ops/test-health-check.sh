@@ -33,6 +33,20 @@ cat >"$work/bin/df" <<'S'
 #!/usr/bin/env bash
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nx 1 1 1 %s%% /\n' "$(cat "$WORK/disk")"
 S
+# Certificates: "s_client" hands one out, "x509 -checkend N" fails when it ends within N seconds.
+cat >"$work/bin/openssl" <<'S'
+#!/usr/bin/env bash
+if [[ "$1" == s_client ]]; then
+  printf '%s\n' "$*" >>"$WORK/tls"
+  [[ ! -e "$WORK/cert" ]] || echo '-----BEGIN CERTIFICATE-----'
+  exit 0
+fi
+grep -q 'BEGIN CERTIFICATE' || exit 1
+while (($#)); do
+  if [[ "$1" == -checkend ]]; then (($(cat "$WORK/cert") > $2)); exit; fi
+  shift
+done
+S
 mv "$work/systemctl" "$work/bin/"
 chmod +x "$work/bin"/*
 export WORK="$work" PATH="$work/bin:$PATH" HEALTH_STATE_DIR="$work/state" BACKUP_DIR="$work/backups" HEALTH_MEMORY_PERCENT=101
@@ -85,6 +99,39 @@ run; run; expect "$before" 'the same languages'
 echo '{"status":"ok","service":"translator-agent","languages_version":"ba9876543210"}' >"$work/accepted"
 run; run; expect $((before + 1)) 'different languages'; [[ "$(last)" == *语言名单* ]] || bad 'languages text'
 rm "$work/offered" "$work/accepted"; run; expect $((before + 2)) 'the languages are the same again'
+
+# With few users ten errors never come together. When nothing works at all,
+# three are enough, and only a translation that worked ends it.
+agent_log="$work/log-translator-agent.service"
+echo 'event=ast_translation_final error_code=""' >"$agent_log"; run
+before="$(sent)"
+for _ in 1 2; do echo 'event=ast_start_failed error_code=QWEN_CONNECT_FAILED'; done >"$agent_log"
+run; run; expect "$before" 'two errors'
+echo 'event=ast_start_failed error_code=QWEN_CONNECT_FAILED' >>"$agent_log"
+run; run; expect $((before + 1)) 'nothing works'; [[ "$(last)" == *全都失败* ]] || bad 'nothing works text'
+rm "$agent_log"; run; run; expect $((before + 1)) 'nobody tried again, so nobody knows'
+echo 'event=ast_translation_final error_code=""' >"$agent_log"; run
+expect $((before + 2)) 'it works again'; [[ "$(last)" == *已恢复*全都失败* ]] || bad 'works again text'
+for _ in {1..5}; do echo 'event=ast_error error_code=QWEN_UPSTREAM_ERROR'; done >>"$agent_log"
+run; run; expect $((before + 2)) 'some errors among translations that work'
+for _ in {1..5}; do echo 'event=ast_start_failed error_code=QWEN_RATE_LIMITED'; done >"$agent_log"
+run; run; expect $((before + 3)) 'too many connections is a problem of its own'; [[ "$(last)" != *全都失败* ]] || bad 'rate limit text'
+rm "$agent_log"; run
+
+# Certificates renew by themselves a month before they end. Say so while there is time.
+before="$(sent)"
+echo $((40 * 86400)) >"$work/cert"; run; run; expect "$before" 'no public address, no certificate to look at'
+[[ ! -e "$work/tls" ]] || bad 'asked for a certificate without a public address'
+export PUBLIC_HEALTH_URL=https://api.example:8443/readyz
+run; run; expect "$before" 'a certificate that lasts'
+[[ "$(tail -n 1 "$work/tls")" == *'-connect api.example:8443'*'-servername api.example'* ]] || bad "certificate of: $(tail -n 1 "$work/tls")"
+echo $((13 * 86400)) >"$work/cert"; run; run; expect $((before + 1)) 'a certificate that ends soon'
+[[ "$(last)" == *证书*14\ 天* ]] || bad 'certificate text'
+echo $((89 * 86400)) >"$work/cert"; run; expect $((before + 2)) 'the certificate was renewed'; [[ "$(last)" == *已恢复* ]] || bad 'renewed text'
+rm "$work/cert"; run; run; expect $((before + 2)) 'no answer is what the check of the public address is for'
+echo 5 >"$work/cert"; PUBLIC_HEALTH_URL=http://api.example/readyz run; PUBLIC_HEALTH_URL=http://api.example/readyz run
+expect $((before + 2)) 'an address without a certificate'
+unset PUBLIC_HEALTH_URL; rm "$work/cert"
 
 for kind in dingtalk wecom; do
   echo '{"errcode":0,"errmsg":"ok"}' >"$work/answer"; ALERT_WEBHOOK_KIND=$kind run --test || bad "$kind"

@@ -50,8 +50,20 @@ languages() { curl --silent --fail --max-time 5 "$1" | grep -oE '"(languages_)?v
 
 reachable() { curl --silent --fail --max-time 5 --output /dev/null "$1"; }
 
-# count UNIT PATTERN: matching log lines of the last five minutes.
-count() { journalctl -u "$1" --since '5 minutes ago' -o cat --no-pager 2>/dev/null | grep -cE "$2"; }
+# expires URL SECONDS: whether the certificate of that address ends within so
+# long. An address without one, or one that does not answer, is not expiring.
+expires() {
+  local host="${1#https://}" certificate
+  [[ "$1" == https://* ]] || return 1
+  host="${host%%[/?#]*}"
+  [[ "$host" == *:* ]] || host+=:443
+  certificate="$(timeout 6 openssl s_client -connect "$host" -servername "${host%:*}" </dev/null 2>/dev/null)"
+  [[ "$certificate" == *'BEGIN CERTIFICATE'* ]] || return 1
+  ! openssl x509 -noout -checkend "$2" <<<"$certificate" >/dev/null 2>&1
+}
+
+# count UNIT PATTERN [MINUTES]: matching log lines of the last five minutes.
+count() { journalctl -u "$1" --since "${3:-5} minutes ago" -o cat --no-pager 2>/dev/null | grep -cE "$2"; }
 
 # stamp FILE: the time in it, or 0.
 stamp() {
@@ -64,11 +76,14 @@ stamp() {
 look() {
   local cloud_unit="${CLOUD_UNIT:-cloud-api.service}" agent_unit="${AGENT_UNIT:-translator-agent.service}"
   local limit="${HEALTH_ERRORS_IN_5_MINUTES:-10}" used n path offered accepted
+  local failed='error_code="?(QWEN_([^R]|R[^A])|VOLCENGINE_|AST_|TRANSLATION_P)'
 
   reachable "${CLOUD_HEALTH_URL:-http://127.0.0.1:8080/readyz}" || problems[cloud]='账户服务（Cloud）没有响应，或者连不上数据库'
   reachable "${AGENT_HEALTH_URL:-http://127.0.0.1:18765/api/health}" || problems[agent]='翻译服务（Agent）没有响应'
   if [[ -n "${PUBLIC_HEALTH_URL:-}" ]]; then
     reachable "$PUBLIC_HEALTH_URL" || problems[public]='从公网地址访问不到服务'
+    # Caddy renews a month before the end. So late, it has failed for weeks.
+    ! expires "$PUBLIC_HEALTH_URL" $((14 * 86400)) || problems[certificate]='公网地址的证书不到 14 天就过期，自动续期没成功。过期后 App 会连不上'
   fi
 
   # Older versions do not say, and then there is nothing to compare.
@@ -79,8 +94,14 @@ look() {
 
   n="$(count "$cloud_unit" '"status":5[0-9][0-9]')"
   ((n < limit)) || problems[cloud_errors]="账户服务 5 分钟内出错 $n 次"
-  n="$(count "$agent_unit" 'error_code="?(QWEN_([^R]|R[^A])|VOLCENGINE_|AST_|TRANSLATION_P)')"
+  n="$(count "$agent_unit" "$failed")"
   ((n < limit)) || problems[agent_errors]="翻译 5 分钟内出错 $n 次，可能是翻译引擎有问题"
+  # With few users that many never come together. Three are enough when nothing
+  # worked in between, and only a translation that worked says that it is over.
+  if (($(count "$agent_unit" 'event="?ast_translation_final' 15) == 0)) &&
+    { [[ -e "$state/translation" ]] || (($(count "$agent_unit" "$failed" 15) >= 3)); }; then
+    problems[translation]='最近的翻译全都失败了，一句都没翻出来。可能是千问欠费、密钥失效，或者连不上千问'
+  fi
   n="$(count "$agent_unit" 'error_code="?SERVER_BUSY')"
   ((n == 0)) || problems[busy]="翻译人数到了上限，5 分钟内有 $n 次没接上"
 
