@@ -19,7 +19,7 @@ func TestSharedInviteProvisionAndDisable(t *testing.T) {
 	if err != nil {
 		t.Fatal("generate fixture")
 	}
-	cutoff := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	cutoff := nextBeijingNewYear()
 	batch, err := f.db.CreateSharedRedemptionCode(context.Background(), f.admin, "internal test", hash, f.now, cutoff)
 	if err != nil {
 		t.Fatal("provision shared invitation")
