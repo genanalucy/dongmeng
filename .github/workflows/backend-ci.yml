@@ -85,4 +85,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Alert script
-        run: bash -n scripts/ops/db-backup.sh && bash scripts/ops/test-health-check.sh
+        run: bash -n scripts/ops/db-backup.sh && bash scripts/ops/test-health-check.sh && bash scripts/ops/test-set-alert-webhook.sh

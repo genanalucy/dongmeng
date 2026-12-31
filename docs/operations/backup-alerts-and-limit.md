@@ -68,6 +68,10 @@ SELECT setval(pg_get_serial_sequence('history_changes', 'cursor'), (SELECT COALE
 
 消息里没有用户内容、密钥和地址。整台服务器死机时它自己发不出消息，要靠外面的服务：设 `HEARTBEAT_URL`，那边一段时间没收到就会通知。
 
+## 以后换群机器人
+
+`sudo /opt/dngmeng/ops/set-alert-webhook.sh`（和 `health-check.sh` 放在一起），粘贴地址回车。它自己认出是飞书、钉钉、企业微信还是 Slack，先发一条测试消息，发得出去才保存。地址不会显示出来，也不会进命令记录。
+
 ## 查「谁连不上、为什么」
 
 Cloud 每个请求一行日志，Agent 每次开始翻译有一行 `event=seat_taken`，都写了是哪个 App：
