@@ -642,8 +642,11 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 	upstreamDone := make(chan struct{})
 	var upstreamMu sync.Mutex
 	upstreamTerminal := false
-	endUpstream := func() {
+	// Hanging up starts at upstreamDone, so the last event has to be queued
+	// first: a restart hangs up at once and would overtake it.
+	endUpstream := func(last browserEvent) {
 		upstreamTerminal = true
+		emit(last)
 		close(upstreamDone)
 	}
 	sink := &eventSink{emit: func(event ast.Event) {
@@ -667,8 +670,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				return
 			}
 			if len(event.Binary) == 0 || len(event.Binary)%2 != 0 {
-				endUpstream()
-				emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned invalid PCM"})
+				endUpstream(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned invalid PCM"})
 				return
 			}
 			// The released Android client expects a tts event before every PCM frame.
@@ -681,8 +683,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 			}
 			emitMessage(outgoingMessage{binary: append([]byte(nil), event.Binary...)})
 		case "detected_language":
-			endUpstream()
-			emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
+			endUpstream(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
 			return
 		case "source_partial", "source_final", "translation_partial", "translation_final":
 			if strings.TrimSpace(event.Message) == "" {
@@ -694,18 +695,15 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				emit(browserEvent{Type: event.Type, CompletionID: event.CompletionID, SourceText: event.SourceText, TranslatedText: event.TranslatedText})
 			}
 		case "finished":
-			endUpstream()
 			if serverFinished.Load() && (audioDropped.Load() || !clientFinished.Load()) {
-				emit(browserEvent{Type: "error", Code: restartingCode, Message: restartingMessage})
+				endUpstream(browserEvent{Type: "error", Code: restartingCode, Message: restartingMessage})
 				return
 			}
-			emit(browserEvent{Type: "finished"})
+			endUpstream(browserEvent{Type: "finished"})
 		case "error":
-			endUpstream()
-			emit(browserEvent{Type: "error", Code: event.Code, Message: event.Message, LogID: event.LogID})
+			endUpstream(browserEvent{Type: "error", Code: event.Code, Message: event.Message, LogID: event.LogID})
 		default:
-			endUpstream()
-			emit(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
+			endUpstream(browserEvent{Type: "error", Code: "TRANSLATION_PROTOCOL_ERROR", Message: "translation service returned an unsupported event"})
 		}
 	}}
 	astSession, err := s.astClient.Start(ctx, start.StartRequest, sink)
@@ -794,8 +792,7 @@ func (s *Server) runConnection(parent context.Context, conn *websocket.Conn, ses
 				// one error and hangs up; cancelling here would drop it.
 				upstreamMu.Lock()
 				if !upstreamTerminal {
-					endUpstream()
-					emit(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
+					endUpstream(browserEvent{Type: "error", Code: "VOLCENGINE_SESSION_FAILED", Message: "translation session failed"})
 				}
 				upstreamMu.Unlock()
 			}
