@@ -24,6 +24,7 @@ type hearingProvider struct {
 	answer time.Duration // from the end of a sentence to its translation
 	late   byte          // this sentence is noticed long after it was said
 	deaf   byte          // this one gets no answer before session.finish
+	holds  byte          // answered with nothing on a used connection, its words come with the next one
 	quits  time.Duration // hangs up this long after the first answer
 
 	dead     atomic.Bool // the first deadUpTo connections end at the next audio
@@ -68,6 +69,18 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var answers sync.WaitGroup
 	var reporting sync.Mutex
 	used := 0 // the total so far, which never goes down
+	last := ""
+	held := ""
+	// Qwen announces the sentence itself first, also as "assistant" and after
+	// whatever came last on the connection: seen with the real one.
+	hear := func(sentence byte, start int) {
+		source := fmt.Sprintf("s%d", sentence)
+		write(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": source, "audio_start_ms": start})
+		reporting.Lock()
+		defer reporting.Unlock()
+		write(map[string]any{"type": "conversation.item.created", "previous_item_id": last, "item": map[string]string{"id": source, "role": "assistant", "type": "message"}})
+		last = source
+	}
 	var noticed atomic.Bool
 	opened := p.dials.Load()
 	translate := func(sentence byte, wait time.Duration) {
@@ -76,8 +89,15 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			defer answers.Done()
 			time.Sleep(wait)
+			reporting.Lock()
 			write(map[string]any{"type": "conversation.item.created", "previous_item_id": source, "item": map[string]string{"id": reply, "role": "assistant", "type": "message"}})
-			if words := fmt.Sprintf("%v %d", language, sentence); silent {
+			last = reply
+			reporting.Unlock()
+			heard, words := fmt.Sprintf("source %d", sentence), fmt.Sprintf("%v %d", language, sentence)
+			if words = held + words; sentence == p.holds && used > 0 {
+				heard, words, held = "", "", words+" "
+			}
+			if silent {
 				write(map[string]any{"type": "response.text.delta", "item_id": reply, "response_id": response, "delta": words})
 				write(map[string]any{"type": "response.text.done", "item_id": reply, "response_id": response, "text": words})
 			} else {
@@ -90,7 +110,7 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"usage":  map[string]any{"input_tokens_details": map[string]int{"audio_tokens": used}}}})
 			reporting.Unlock()
 			// The order of source and translation is not fixed.
-			write(map[string]any{"type": "conversation.item.input_audio_transcription.completed", "item_id": source, "transcript": fmt.Sprintf("source %d", sentence)})
+			write(map[string]any{"type": "conversation.item.input_audio_transcription.completed", "item_id": source, "transcript": heard})
 			if p.quits > 0 {
 				time.Sleep(p.quits)
 				_ = conn.CloseNow()
@@ -125,14 +145,14 @@ func (p *hearingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						go func(start int) {
 							defer answers.Done()
 							time.Sleep(lateBy)
-							write(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": fmt.Sprintf("s%d", p.late), "audio_start_ms": start})
+							hear(p.late, start)
 							translate(p.late, 0)
 						}(sent)
 					}
 				} else if raw[0] != 0 {
 					if heard == 0 {
 						heard = raw[0]
-						write(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": fmt.Sprintf("s%d", heard), "audio_start_ms": sent})
+						hear(heard, sent)
 					}
 					quiet = 0
 				} else if quiet += pcmFrameMs; quiet >= 1000 && heard != 0 && heard != p.deaf {
@@ -201,6 +221,7 @@ func keepingClient(t *testing.T, provider *hearingProvider) Client {
 	server := httptest.NewTLSServer(provider)
 	t.Cleanup(server.Close)
 	keeper := newQwenKeeper()
+	keeper.after = 0
 	t.Cleanup(func() {
 		keeper.mu.Lock()
 		defer keeper.mu.Unlock()
@@ -222,6 +243,7 @@ func TestQuickTurnsStayWithinTheConnectionLimit(t *testing.T) {
 	defer cancel()
 	provider := &hearingProvider{limit: 10, answer: 300 * time.Millisecond}
 	client := keepingClient(t, provider)
+	client.(qwenClient).keeper.after = qwenKeepAfter
 	const turns = 24
 	said := make([]saidTurn, turns+1)
 	var all sync.WaitGroup
@@ -267,6 +289,47 @@ func TestATurnThatStallsStillGetsItsTranslation(t *testing.T) {
 	expect(t, "after it", say(ctx, client, "c", "en", 3, 5), "en 3")
 	if dials, finishes := provider.dials.Load(), provider.finishes.Load(); dials != 2 || finishes != 1 {
 		t.Errorf("%d connections and %d finishes, want 2 and 1", dials, finishes)
+	}
+}
+
+// Seen with the real Qwen: on a used connection it answered a sentence with
+// nothing, and its words came out with the next one.
+func TestASentenceWithoutAnAnswerIsNotLostOrMixedUp(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := keepingClient(t, &hearingProvider{holds: 2})
+	expect(t, "first", say(ctx, client, "c", "en", 1, 5), "en 1")
+	if got := say(ctx, client, "c", "en", 2, 5); got.err != "QWEN_CONNECTION_CLOSED" || len(got.translations) > 0 {
+		t.Errorf("without an answer: got %q %q", got.translations, got.err)
+	}
+	expect(t, "second try", say(ctx, client, "c", "en", 2, 5), "en 2")
+	expect(t, "after it", say(ctx, client, "c", "en", 3, 5), "en 3")
+}
+
+// Somebody who speaks at an ordinary pace never gets a used connection.
+func TestTurnsOnlyShareWhenManyConnectionsWereOpened(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	provider := &hearingProvider{}
+	client := keepingClient(t, provider)
+	keeper := client.(qwenClient).keeper
+	keeper.after = 2
+	for n, want := range []int32{1, 2, 3, 3} {
+		expect(t, "turn", say(ctx, client, "c", "en", byte(n+1), 5), fmt.Sprintf("en %d", n+1))
+		if dials := provider.dials.Load(); dials != want {
+			t.Errorf("%d connections after turn %d, want %d", dials, n+1, want)
+		}
+	}
+	keeper.mu.Lock()
+	for i := range keeper.dialed {
+		keeper.dialed[i] = keeper.dialed[i].Add(-time.Minute)
+	}
+	keeper.mu.Unlock()
+	expect(t, "a minute later", say(ctx, client, "c", "en", 5, 5), "en 5")
+	if dials := provider.dials.Load(); dials != 4 {
+		t.Errorf("%d connections, want 4", dials)
 	}
 }
 

@@ -117,6 +117,9 @@ func (c qwenClient) openKept(ctx context.Context, request StartRequest, sink Eve
 	endpoint.RawQuery = query.Encode()
 	dialCtx, cancel := context.WithTimeout(opening, 10*time.Second)
 	dial := func() (*websocket.Conn, *http.Response, error) {
+		if c.keeper != nil {
+			c.keeper.dials()
+		}
 		return websocket.Dial(dialCtx, endpoint.String(), &websocket.DialOptions{HTTPClient: c.httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.apiKey}}})
 	}
 	dialedAt := time.Now()

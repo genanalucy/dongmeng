@@ -16,6 +16,10 @@ import (
 // Qwen then closes the sentence by itself. The turn is over once everything it
 // heard has its source text and its translation. Whenever that is not certain,
 // the turn ends with "session.finish" as before and the connection is not kept.
+//
+// A connection of its own is still the better one: on a used one Qwen sometimes
+// answers a sentence with nothing. So turns only share once a few connections
+// were opened within a minute.
 
 const (
 	// Qwen ends a sentence after one second of silence, which it does not bill.
@@ -33,6 +37,9 @@ const (
 	qwenKeepTurnWithin = 2 * time.Minute
 	// Connections end after an hour. Do not lend an old one.
 	qwenKeepWithin = 30 * time.Minute
+	// So many connections within a minute before turns share them: with two for
+	// each direction and a few second tries that stays within ten.
+	qwenKeepAfter = 3
 	// Overlapping turns into the same language need one connection each.
 	qwenKeepPerLanguage = 2
 	// After a longer pause a connection is checked before it is used again.
@@ -46,11 +53,30 @@ var qwenKeepIdle = time.Minute
 // qwenKeeper holds connections between the turns of a conversation. The key
 // contains the session, so nobody ever gets the connection of somebody else.
 type qwenKeeper struct {
-	mu   sync.Mutex
-	idle map[string][]*qwenSession
+	mu     sync.Mutex
+	idle   map[string][]*qwenSession
+	after  int
+	dialed []time.Time // the last of them, for busy
 }
 
-func newQwenKeeper() *qwenKeeper { return &qwenKeeper{idle: make(map[string][]*qwenSession)} }
+func newQwenKeeper() *qwenKeeper {
+	return &qwenKeeper{idle: make(map[string][]*qwenSession), after: qwenKeepAfter}
+}
+
+// dials notes a new connection of any turn.
+func (k *qwenKeeper) dials() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.dialed = append(k.dialed, time.Now())
+	k.dialed = k.dialed[max(0, len(k.dialed)-k.after):]
+}
+
+// busy reports whether turns should share connections now.
+func (k *qwenKeeper) busy() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.dialed) >= k.after && (k.after == 0 || time.Since(k.dialed[0]) < time.Minute)
+}
 
 func (k *qwenKeeper) put(s *qwenSession) {
 	k.mu.Lock()
@@ -144,6 +170,7 @@ type qwenTurn struct {
 	lastEvent  time.Time
 	heard      map[string]*qwenHeard // by source item
 	replies    map[string]string     // translation item to source item
+	unsaid     bool                  // something heard came back without words
 	over       bool                  // the connection is no longer this turn's
 	opened     int                   // 1 when the connection was made for it
 	before     qwenUsage
@@ -171,7 +198,7 @@ func (t *qwenTurn) hears(id string) *qwenHeard {
 // connect lends a kept connection or opens one. Without a keeper the
 // connection belongs to the client alone and turn is nil.
 func (c qwenClient) connect(ctx context.Context, request StartRequest, sink EventSink, within, limit time.Duration) (*qwenSession, *qwenTurn, error) {
-	if c.keeper == nil || request.SessionID == "" {
+	if c.keeper == nil || request.SessionID == "" || !c.keeper.busy() {
 		session, err := c.open(ctx, request, sink, within, limit)
 		return session, nil, err
 	}
@@ -251,10 +278,14 @@ func (s *qwenSession) observe(e qwenEvent) bool {
 	s.turnMu.Lock()
 	turn := s.turn
 	stray := false
+	// Qwen announces a sentence like its translation, as "assistant". It comes
+	// after the last translation of the turn before, but it is not a late part
+	// of that: its speech has just begun.
+	translation := e.Type == "conversation.item.created" && e.Item.Role == "assistant" && (turn == nil || turn.heard[e.Item.ID] == nil)
 	if strings.HasPrefix(e.Type, "response.") || strings.HasPrefix(e.Type, "conversation.item.input_audio_transcription.") {
 		stray = s.past[e.ItemID]
 	}
-	if e.Type == "conversation.item.created" && e.Item.Role == "assistant" {
+	if translation {
 		stray = s.past[e.PreviousItemID]
 	}
 	if turn == nil && strings.HasPrefix(e.Type, "response.audio") {
@@ -279,9 +310,14 @@ func (s *qwenSession) observe(e qwenEvent) bool {
 	case "conversation.item.input_audio_transcription.completed":
 		if stray = stray || turn == nil; !stray {
 			turn.hears(e.ItemID).source = true
+			turn.unsaid = turn.unsaid || strings.TrimSpace(e.Transcript) == ""
+		}
+	case "response.audio_transcript.done", "response.text.done":
+		if turn != nil && !stray && strings.TrimSpace(e.Transcript+e.Text+s.translation[e.ItemID]) == "" {
+			turn.unsaid = true
 		}
 	case "conversation.item.created":
-		if turn != nil && !stray && e.Item.Role == "assistant" {
+		if turn != nil && !stray && translation {
 			turn.replies[e.Item.ID] = e.PreviousItemID
 		}
 	case "response.done":
@@ -294,7 +330,7 @@ func (s *qwenSession) observe(e qwenEvent) bool {
 		}
 	}
 	s.handling = !stray
-	complete := stray && turn != nil && !turn.finishedAt.IsZero() && len(turn.heard) > 0 && turn.settled()
+	complete := stray && turn != nil && !turn.finishedAt.IsZero() && len(turn.heard) > 0 && turn.settled() && !turn.unsaid
 	s.turnMu.Unlock()
 	if complete {
 		s.terminal(Event{Type: "finished"})
@@ -372,7 +408,7 @@ func (s *qwenSession) awaitTurn(turn *qwenTurn) {
 		if quiet > waited {
 			quiet = waited
 		}
-		done, unsure := false, false
+		done, unsure, unsaid := false, false, turn.unsaid
 		switch {
 		case s.handling || waited < qwenTurnSettles:
 		case len(turn.heard) == 0:
@@ -381,12 +417,20 @@ func (s *qwenSession) awaitTurn(turn *qwenTurn) {
 			done = turn.frames <= qwenTouchFrames && s.tellsSpeech && waited >= 2*qwenTurnSettles
 			unsure = !done && (turn.frames > qwenTouchFrames || !s.tellsSpeech)
 		case turn.settled():
-			done = quiet >= qwenTurnQuiet
+			// On a used connection Qwen may answer a sentence with nothing at all
+			// and add its words to the next answer. They must not reach the next turn.
+			done = quiet >= qwenTurnQuiet && !turn.unsaid
+			unsure = quiet >= qwenTurnQuiet && turn.unsaid
 		default:
 			unsure = quiet >= qwenTurnStalls
 		}
 		s.turnMu.Unlock()
 		switch {
+		case unsure && unsaid && turn.opened == 0:
+			// "session.finish" does not bring the words either. On a connection
+			// of its own the sentence works; the app sends it again.
+			s.terminal(Event{Type: "error", Code: "QWEN_CONNECTION_CLOSED", Message: "translation connection closed before completion"})
+			return
 		case unsure:
 			// The connection reports the rest and its own end.
 			_ = s.Finish(s.ctx)
