@@ -18,6 +18,12 @@ public struct RecordingName: Equatable, Sendable {
         "\(sessionId).\(kind.rawValue).\(Int64((startedAt.timeIntervalSince1970 * 1000).rounded()))"
     }
 
+    /// 压好以后叫什么：`<会话编号>.<开始时间毫秒>`。一条记录可以有好几段，名字不能只用会话编号。
+    public var take: String { "\(sessionId).\(Int64((startedAt.timeIntervalSince1970 * 1000).rounded()))" }
+
+    /// 几段拼成的一整段。
+    public static func joined(_ sessionId: String) -> String { sessionId + ".all" }
+
     public init?(text: String) {
         let parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 3, !parts[0].isEmpty, let kind = HistorySessionRecord.Kind(rawValue: parts[1]),
@@ -26,6 +32,13 @@ public struct RecordingName: Equatable, Sendable {
     }
 
     /// 播放器上的时间，照设计稿 `0:00`、`11:15`；满一小时 `1:02:03`。
+    /// 旁白读的时长：「3分12秒」。写成 3:12 会被读成几点几分。
+    public static func spoken(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)
+        return (h > 0 ? "\(h)小时" : "") + (h > 0 || m > 0 ? "\(m)分" : "") + "\(s)秒"
+    }
+
     public static func clock(_ seconds: Double) -> String {
         let total = max(0, Int(seconds))
         let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)

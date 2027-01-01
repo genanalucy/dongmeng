@@ -57,10 +57,10 @@ struct LoginButton: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: Self.height)
-            .background(fill, in: Capsule())
+            .background(fill, in: Capsule(style: .circular))
             // Apple 标志素材自带白底，裁成胶囊形，避免盖住按钮左端圆角。
-            .clipShape(Capsule())
-            .contentShape(Capsule())
+            .clipShape(Capsule(style: .circular))
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(LoginButtonStyle())
         .disabled(busy)
@@ -86,6 +86,8 @@ struct LoginButton: View {
 private struct LoginButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            // Apple 标志图自带白底，先合成一层再变淡，不然那一块比旁边亮。
+            .compositingGroup()
             .opacity(configuration.isPressed ? 0.75 : 1)
             .animation(.timingCurve(0.2, 0.8, 0.3, 1, duration: 0.2), value: configuration.isPressed)
     }

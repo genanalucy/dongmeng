@@ -26,13 +26,13 @@ struct RecordingPlayerView: View {
             times.offset(y: 24 * u)
             key(x: 9, y: 76, size: 26, label: "看翻译记录", id: "archive.player.transcript",
                 enabled: onTranscript != nil, action: { onTranscript?() }) {
-                PlayerIcon.transcript.view(LT.Color.archiveSecondary)
+                PlayerIcon.transcript.view(LT.Color.icon)
             }
             key(x: 145, y: 72, size: 34, label: "后退 15 秒", id: "archive.player.back",
                 enabled: canPlay, action: { playback.skip(-15) }) { skipIcon(.back) }
             key(x: 227, y: 72, size: 34, label: playback.isPlaying ? "暂停" : "播放", id: "archive.player.play",
                 enabled: canPlay, action: playback.toggle) {
-                (playback.isPlaying ? PlayerIcon.pause : .play).view(LT.Color.icon)
+                (playback.isPlaying ? PlayerIcon.pause : .play).view(LT.Color.text)
             }
             key(x: 309, y: 72, size: 34, label: "前进 15 秒", id: "archive.player.forward",
                 enabled: canPlay, action: { playback.skip(15) }) { skipIcon(.forward) }
@@ -62,7 +62,7 @@ struct RecordingPlayerView: View {
         .offset(y: 2.5 * u - 22)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
-        .accessibilityValue("\(RecordingName.clock(shown))，共 \(RecordingName.clock(duration))")
+        .accessibilityValue("\(RecordingName.spoken(shown))，共 \(RecordingName.spoken(duration))")
         .accessibilityAdjustableAction { direction in
             guard canPlay else { return }
             playback.skip(direction == .increment ? 15 : -15)
@@ -80,10 +80,11 @@ struct RecordingPlayerView: View {
                 .accessibilityIdentifier("archive.player.elapsed")
             Spacer()
             Text("–" + RecordingName.clock(duration - Double(Int(shown))))
-                .accessibilityLabel("剩余 " + RecordingName.clock(duration - Double(Int(shown))))
+                .accessibilityLabel("剩余 " + RecordingName.spoken(duration - Double(Int(shown))))
                 .accessibilityIdentifier("archive.player.remaining")
         }
-        .font(LTFont.sora(16 * u))
+        // 上下都排着东西，字跟着系统放大会压到进度条和按键。
+        .font(LTFont.soraFixed(16 * u))
         .monospacedDigit()
         .foregroundStyle(LT.Color.secondary)
         .frame(width: 488 * u, height: 20 * u)
@@ -91,7 +92,7 @@ struct RecordingPlayerView: View {
 
     @ViewBuilder
     private var share: some View {
-        let icon = PlayerIcon.share.view(LT.Color.archiveSecondary)
+        let icon = PlayerIcon.share.view(LT.Color.icon)
             .frame(width: 26 * u, height: 26 * u)
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
@@ -126,10 +127,10 @@ struct RecordingPlayerView: View {
 
     private func skipIcon(_ icon: PlayerIcon) -> some View {
         ZStack {
-            icon.view(LT.Color.icon)
+            icon.view(LT.Color.text)
             Text("15")
                 .font(LTFont.soraFixed(10 * u, .semibold))
-                .foregroundStyle(LT.Color.icon)
+                .foregroundStyle(LT.Color.text)
         }
     }
 }

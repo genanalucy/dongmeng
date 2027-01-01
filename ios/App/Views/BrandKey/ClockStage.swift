@@ -41,7 +41,7 @@ import LiveTransCore
         if input.since != nil, still == nil, left > 0 {
             // 满 100 分钟多一位数，键跟着变宽。
             widening = Task { @MainActor [weak self] in
-                guard (try? await Task.sleep(for: .seconds(left))) != nil, let self else { return }
+                guard (try? await Task.sleep(for: .seconds(left))) != nil, !Task.isCancelled, let self else { return }
                 goal.isWide = true
                 run()
             }
@@ -142,7 +142,7 @@ struct PanelClock: View {
                         Color.clear
                             .accessibilityElement()
                             .accessibilityLabel("录音时长")
-                            .accessibilityValue(ClockText.text(clocks.seconds(at: context.date)))
+                            .accessibilityValue(RecordingName.spoken(Double(clocks.seconds(at: context.date))))
                             .accessibilityAddTraits(.isStaticText)
                             .accessibilityIdentifier(isFace ? "f2f.clock" : "solo.clock")
                     }
@@ -194,7 +194,7 @@ struct ClockValue: ViewModifier {
     let isOn: Bool
 
     func body(content: Content) -> some View {
-        content.accessibilityValue(isOn ? "录音时长 " + ClockText.text(clocks.seconds(at: .now)) : "")
+        content.accessibilityValue(isOn ? "录音时长 " + RecordingName.spoken(Double(clocks.seconds(at: .now))) : "")
     }
 }
 
@@ -217,9 +217,7 @@ struct RecordRim: View {
             } else if reduceMotion {
                 rim
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
-                    rim.opacity(Breathing.opacity(at: context.date.timeIntervalSince(litSince)))
-                }
+                SystemLoop(loops: [.breathing(since: litSince)]) { rim }
             }
         }
         .allowsHitTesting(false)
