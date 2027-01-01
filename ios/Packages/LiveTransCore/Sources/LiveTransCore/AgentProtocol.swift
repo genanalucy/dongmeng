@@ -8,13 +8,16 @@ public struct StartMessage: Equatable, Sendable {
     public var targetLanguage: String
     public var userId: String?
     public var installId: String?
+    public var mode: Mode
 
-    public init(sessionId: String, sourceLanguage: String, targetLanguage: String, userId: String? = nil, installId: String? = nil) {
+    public init(sessionId: String, sourceLanguage: String, targetLanguage: String, userId: String? = nil, installId: String? = nil,
+                mode: Mode = .speech) {
         self.sessionId = sessionId
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
         self.userId = userId
         self.installId = installId
+        self.mode = mode
     }
 
     /// 序列化为 `start` 消息。键顺序不影响服务端，测试里按字典比较。
@@ -22,7 +25,7 @@ public struct StartMessage: Equatable, Sendable {
         var object: [String: Any] = [
             "type": "start",
             "sessionId": sessionId,
-            "mode": "s2s",
+            "mode": mode.rawValue,
             "sourceLanguage": sourceLanguage,
             "targetLanguage": targetLanguage,
             "targetAudioFormat": "pcm",
@@ -40,6 +43,10 @@ public enum TranslationSessionEndReason: Equatable, Sendable {
     case replaced
     /// 服务端结束了本次会话。
     case ended
+    /// 说到一半用量用完。
+    case quotaExhausted
+    /// 说到一半账户被停用。
+    case accountDisabled
 }
 
 public enum SubtitleKind: Equatable, Sendable {
@@ -68,15 +75,58 @@ public struct AgentProtocolError: Error, Equatable, CustomStringConvertible {
 public enum AgentProtocol {
     public static let finishMessage = #"{"type":"finish"}"#
 
-    /// 网关启动上游失败时总是返回同一句英文，具体原因只在 code 里。
+    /// 翻译服务报错时给用户看的一句话。服务端的说明都是英文，不直接显示；具体原因看 code。
     public static func errorText(code: String, message: String) -> String {
-        guard message == "translation service is unavailable" else { return message }
-        let title = "翻译服务启动失败"
-        guard code != "UNKNOWN", (1...64).contains(code.utf8.count),
-              code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) })
-        else { return title }
-        return "\(title)\n\(code)"
+        let isCode = code != "UNKNOWN" && (1...64).contains(code.utf8.count)
+            && code.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+        func text(_ title: String) -> String { isCode ? "\(title)\n\(code)" : title }
+        switch message {
+        // 没连上上游的翻译引擎，总是这一句。
+        case "translation service is unavailable": return text("翻译服务启动失败")
+        // 已经在翻了，上游的翻译引擎中途出错。上游自己的码不固定，认这两句。
+        case "translation session failed", "Qwen translation service error": return text("服务暂时不可用")
+        default: break
+        }
+        if isUpstreamDrop(code: code, message: message), !isConnectFailure(code: code) { return text("服务暂时不可用") }
+        if message != unexplained, message.contains(where: { !$0.isASCII }) { return message }
+        return text("出错了，请重试")
     }
+
+    /// 上游的翻译引擎中途自己断开、出错：和没网断线一样，换一次会话通常就好。
+    /// 配置、鉴权、额度、参数不对的不算，再接也一样。
+    public static func isUpstreamDrop(code: String, message: String) -> Bool {
+        upstreamDropCodes.contains(code) || upstreamDropMessages.contains(message)
+    }
+
+    /// 翻译服务连上游的翻译引擎没连上，或者刚连上就断：多半是网络闪了一下，再试一次。密钥配错也是这个码，所以别一直试。
+    public static func isConnectFailure(code: String) -> Bool { code == "QWEN_CONNECT_FAILED" || code == "QWEN_SESSION_UPDATE_FAILED" }
+
+    /// 翻译服务正在重启，几秒就好。
+    public static let serviceRestarting = "SERVICE_RESTARTING"
+    /// 说话途中翻译服务连不上 Cloud API，没法确认会话还有没有效：Cloud 起来就好，和重启一样接回去。
+    public static let authorizationUnavailable = "TRANSLATION_AUTH_UNAVAILABLE"
+    /// 服务正在起来：马上再连多半还没好，等两秒。
+    public static func isStartingUp(code: String) -> Bool { code == serviceRestarting || code == authorizationUnavailable }
+    /// 翻译服务不认这份授权：换一份新的就好。
+    public static let invalidAuthorization = "TRANSLATION_AUTH_INVALID"
+
+    /// 用的人太多，过几秒多半就有位置。
+    public static func isBusy(code: String) -> Bool { code == "SERVER_BUSY" || code == "QWEN_RATE_LIMITED" }
+
+    private static let upstreamDropCodes: Set<String> = [
+        serviceRestarting, authorizationUnavailable, "QWEN_CONNECT_FAILED", "QWEN_SESSION_UPDATE_FAILED",
+        "QWEN_CONNECTION_CLOSED", "QWEN_RESPONSE_FAILED", "QWEN_INVALID_AUDIO", "QWEN_EVENT_LIMIT",
+        "QWEN_FINISH_TIMEOUT", "QWEN_SESSION_LIMIT", "QWEN_UPSTREAM_ERROR",
+    ]
+    private static let upstreamDropMessages: Set<String> = [
+        "translation session failed", "Qwen translation service error",
+        "translation connection closed before completion", "translation response did not complete",
+        "translation returned invalid audio", "translation returned truncated audio", "translation ended before audio completion",
+        "translation event exceeded safe bounds", "translation session did not finish in time", "translation session reached its time limit",
+    ]
+
+    /// 服务端没给说明时用的。
+    static let unexplained = "翻译服务错误。"
 
     /// WebSocket 子协议：版本 + 会话令牌。令牌只出现在握手里。
     public static func subprotocols(token: String) -> [String] {
@@ -111,8 +161,10 @@ public enum AgentProtocol {
             switch code {
             case "TRANSLATION_SESSION_REPLACED": return .sessionTerminated(.replaced)
             case "TRANSLATION_SESSION_ENDED": return .sessionTerminated(.ended)
+            case "QUOTA_EXHAUSTED": return .sessionTerminated(.quotaExhausted)
+            case "ACCOUNT_DISABLED": return .sessionTerminated(.accountDisabled)
             default:
-                let message = (json["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "翻译服务错误。"
+                let message = (json["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? unexplained
                 return .error(code: code, message: message)
             }
         default:

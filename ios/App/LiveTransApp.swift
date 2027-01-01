@@ -5,19 +5,37 @@ import LiveTransCore
 struct LiveTransApp: App {
     @StateObject private var app = AppModel()
 
+    init() {
+        #if DEBUG
+        TestLog.quiet()
+        #endif
+        GreetingWarm.begin()
+    }
+
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .environmentObject(app)
-                .preferredColorScheme(.dark)
+            #if DEBUG || PREVIEW_BYPASS
+            if EchoCheck.isOn { EchoCheckView() } else { root }
+            #else
+            root
+            #endif
         }
+    }
+
+    private var root: some View {
+        RootView()
+            .environmentObject(app)
+            .environment(\.planTable, app.planTable)
+            .preferredColorScheme(.dark)
     }
 }
 
-/// CI 截图用的启动参数。`-LTScreen welcome|email|main|main-dial|main-f2f|main-f2f-dial|main-key-recording|main-key-dim|main-f2f-key-recording|plans`，
+/// CI 截图用的启动参数。`-LTScreen welcome|email|main|main-arc|main-dial|main-f2f|main-f2f-dial|main-key-recording|main-key-dim|main-f2f-key-recording|plans`，
 /// 以及置灰态 `main-dial-disabled|main-f2f-dial-disabled`（目标语言停在法语，两边邻居多是没开通的灰色），
-/// 和状态胶囊 `main-capsule-recording|main-capsule-paused|main-capsule-translating`（空闲主屏右上角固定一枚胶囊，
-/// 计时取 Figma 的 03:12 / 12:48 / 05:21，不开会话）。
+/// `main-arc`、`main-f2f-arc` 底部是弧形。开场和登录的某一刻是 `opening-at-<毫秒>`、`welcome-at-<毫秒>`、`login-at-<毫秒>`、`email-at-<毫秒>`，见 `LaunchScreenshot`。单向翻译的字幕是 `solo-lines-<几句>`，见 `SoloScreenshot`。
+/// `main-switch-<第几帧>` 停在单向翻译切到面对面的那一帧，`main-switch-back-<第几帧>` 是切回来。
+/// 提示胶囊 `main-notice-connecting|main-notice-mic|main-notice-error|main-notice-f2f`（连接中、没给麦克风权限 `21:17876`、启动失败、面对面对话中启动失败）。
+/// 其余几种提示胶囊都是 `main-notice-<名字>`（面对面，我方这边），名字见 `RootView.notice(_:)`。
 /// 截图模式的可用语言固定为内置四种（中、英、法、越），不联网。
 /// 师兄安卓端结构的原生界面（DECISIONS 2026-12-06）：`account`（设置首页 466:35768）、`side-menu`（侧边菜单 80:6848）、`account-security`、`account-settings`、`account-usage`、
 /// `history`（历史列表）、`f2f-conversation`（面对面对话视图）、`f2f-split`（面对面视图）。都用示例数据，不联网。
@@ -27,43 +45,146 @@ enum LaunchScreen {
         guard let index = args.firstIndex(of: "-LTScreen"), index + 1 < args.count else { return nil }
         return args[index + 1]
     }
+
+    /// 测试用：一进主屏底部就是弧形。
+    static var opensArc: Bool { ProcessInfo.processInfo.arguments.contains("-LTArc") }
+
+    /// 截图用（`-LTScroll 120`）：最上面那一页往上滑这么多，看顶边的玻璃。
+    static func scrollIfAsked() {
+        #if DEBUG
+        let away = UserDefaults.standard.double(forKey: "LTScroll")
+        guard away > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            func all(_ view: UIView) -> [UIScrollView] { (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(all) }
+            let windows = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            var top = windows.first?.rootViewController
+            while let next = top?.presentedViewController { top = next }
+            let views = top.map { all($0.view) } ?? []
+            guard let view = views.filter({ $0.window != nil && $0.bounds.height > 200 }).max(by: { $0.bounds.height < $1.bounds.height }) else { return }
+            view.setContentOffset(CGPoint(x: view.contentOffset.x, y: view.contentOffset.y + away), animated: false)
+        }
+        #endif
+    }
+
+    /// 截图用（`-LTDrawn`）：第一帧画出来以后留个记号，脚本看到了再拍。
+    static func markDrawn() {
+        #if DEBUG
+        guard ProcessInfo.processInfo.arguments.contains("-LTDrawn") else { return }
+        DispatchQueue.main.async {
+            FileManager.default.createFile(atPath: NSTemporaryDirectory() + "drawn", contents: nil)
+        }
+        #endif
+    }
 }
 
 /// 根路由。CI 截图时用启动参数 `-LTScreen` 直接打开某一屏。
 struct RootView: View {
     @EnvironmentObject private var app: AppModel
-    @State private var showEmail = false
     /// 截图用的空闲会话，避免每次刷新 body 都新建控制器。
     @StateObject private var screenshotTranslator = TranslationController(api: nil, installId: "preview")
 
     private var forcedScreen: String? { LaunchScreen.name }
+    /// 状态胶囊的 18 种（2026-12-25 Ralph 定稿）里，截图入口要单独摆出来的几种。
+    static func notice(_ screen: String?) -> CapsuleNotice? {
+        guard let screen, screen.hasPrefix("main-notice-") else { return nil }
+        switch screen.dropFirst("main-notice-".count) {
+        case "linking": return .connecting
+        case "failed": return .failure("翻译服务启动失败\nQWEN_SESSION_REJECTED")
+        case "saved": return .saved
+        case "quiet": return .quiet
+        case "cut": return .recordingCut
+        case "text": return .textCut
+        case "offline": return .failure("网络不可用")
+        case "timeout": return .failure("翻译连接超时，请重新说一次")
+        case "unavailable": return .failure("服务暂时不可用（internal_error）")
+        case "busy": return .failure("尝试太频繁，请稍后再试")
+        case "unknown": return .failure("出错了，请重试")
+        case "device": return .failure("已在另一台设备开始翻译")
+        case "ended": return .failure("翻译已结束")
+        case "denied": return .failure(TranslationController.microphoneDenied)
+        case "login": return .failure("登录已过期，请重新登录")
+        case "disabled": return .failure("这个账户已停用")
+        case "usage80": return .usage(percent: 80)
+        case "usage90": return .usage(percent: 90)
+        case "usage100": return .usage(percent: 100)
+        case "expired": return .failure("套餐已到期，续订后可以继续翻译")
+        case "ending":
+            return CapsuleNotice(text: "试用即将到期", icon: .planEnding, tone: .warning, action: .showUsage,
+                                 actionTitle: "查看", explanation: "今天 21:30 到期。")
+        case "cloudfull": return .cloudFull
+        // 停在从菜单键分裂出来、融回去的第几帧（`NoticeStage`）。
+        case let moment where moment.hasPrefix("split-") || moment.hasPrefix("melt-"): return .failure("翻译连接超时，请重新说一次")
+        default: return nil
+        }
+    }
     private static let french = DialLanguage.all.first { $0.id == "fr" }
+    /// `-LTFailure <那句话>`：`main-failed` 停在哪种失败上。
+    private static var failure: String {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "-LTFailure"), index + 1 < args.count else { return "" }
+        return args[index + 1]
+    }
 
     var body: some View {
         Group {
             switch forcedScreen {
-            case "welcome": WelcomeView()
-            case "email": EmailLoginView()
+            case "welcome": LaunchFlow(isLoggedIn: false)
+            case let screen? where LaunchScreenshot.handles(screen): LaunchScreenshot(screen: screen, translator: screenshotTranslator)
+            // `email` 刚进来，`email-name|cover|peek|wrong|busy|wait|sleep`：跳鼠的几种样子。
+            case let screen? where screen == "email" || EmailScreenshot.moods.contains(screen): EmailScreenshot(screen: screen)
+            // 注册页甲的几种样子，名字见 `EmailSignUpScreenshot`。
+            case let screen? where EmailSignUpScreenshot.handles(screen): EmailSignUpScreenshot(screen: screen)
             case "main": MainView(translator: screenshotTranslator)
+            // `main-cards`、`main-f2f-cards`：主页带着胶囊，几张用 `-LTCards` 给。
+            case "main-cards": MainView(translator: screenshotTranslator)
+            case "main-f2f-cards": MainView(translator: screenshotTranslator, faceToFace: true)
+            // `custom-swipe-44`：第二张左滑到 44 停住。
+            case let screen? where screen == "custom" || screen.hasPrefix("custom-swipe-"): NavigationStack { CustomPage(store: app.preferences) }
+            case "custom-add", "custom-full": NavigationStack { CustomPage(store: app.preferences, isAdding: forcedScreen == "custom-add") }
+            case "main-arc": MainView(translator: screenshotTranslator, arc: true)
             case "main-dial": MainView(translator: screenshotTranslator, opensDial: true)
+            case let screen? where screen.hasPrefix("main-switch-"):
+                MainView(translator: screenshotTranslator, faceToFace: !screen.hasPrefix("main-switch-back-"),
+                         switchFrames: screen.split(separator: "-").last.flatMap { Int($0) } ?? 0)
             case "main-f2f": MainView(translator: screenshotTranslator, faceToFace: true)
+            case "main-f2f-arc": MainView(translator: screenshotTranslator, faceToFace: true, arc: true)
+            case let screen where Self.notice(screen) != nil:
+                MainView(translator: screenshotTranslator, faceToFace: true, noticePreview: Self.notice(screen))
+            // 转盘展开着，胶囊跟着弧弯（画板「转盘展开 · 胶囊跟着弧弯」）。
+            case "main-notice-dial":
+                MainView(translator: screenshotTranslator, opensDial: true, faceToFace: true,
+                         noticePreview: Self.notice("main-notice-timeout"))
+            case "main-notice-arc":
+                MainView(translator: screenshotTranslator, faceToFace: true, arc: true,
+                         noticePreview: Self.notice("main-notice-device"))
             case "main-f2f-dial": MainView(translator: screenshotTranslator, opensDial: true, faceToFace: true)
             case "main-dial-disabled":
                 MainView(translator: screenshotTranslator, opensDial: true, initialTarget: Self.french)
             case "main-f2f-dial-disabled":
                 MainView(translator: screenshotTranslator, opensDial: true, faceToFace: true, initialTarget: Self.french)
-            case "main-capsule-recording": MainView(translator: screenshotTranslator, capsulePreview: .recording)
-            case "main-capsule-paused": MainView(translator: screenshotTranslator, capsulePreview: .paused)
-            case "main-capsule-translating": MainView(translator: screenshotTranslator, capsulePreview: .translating)
+            case "main-notice-connecting": NoticeScreenshot(phase: .connecting)
+            case "main-notice-mic": NoticeScreenshot(phase: .failed(TranslationController.microphoneDenied))
+            case "main-notice-error": NoticeScreenshot(phase: .failed("翻译服务启动失败\nQWEN_SESSION_REJECTED"))
+            // 真的失败（`-LTFailure <那句话>`），不是摆出来的胶囊：点了按键会真的走下去。
+            case "main-failed", "main-f2f-failed":
+                NoticeScreenshot(phase: .failed(Self.failure), conversation: forcedScreen == "main-f2f-failed")
+            case "main-notice-f2f":
+                NoticeScreenshot(phase: .failed("翻译服务启动失败\nQWEN_SESSION_REJECTED"), conversation: true)
+            // 几种状态一起来：没翻成、录音没存全、记录没存上；后一个再加上没有麦克风权限。
+            case "main-notice-queue":
+                NoticeScreenshot(phase: .failed("翻译连接超时，请重新说一次"), conversation: true, cutsBoth: true)
+            case "main-notice-queue-mic":
+                NoticeScreenshot(phase: .failed(TranslationController.microphoneDenied), conversation: true, cutsBoth: true)
             // 底栏录音键固定在录音中（20:3959），光环冻结在 t=0（100%）或 t=1.6（15%）。
             case "main-key-recording": MainView(translator: screenshotTranslator, keyPreview: .full)
             case "main-key-dim": MainView(translator: screenshotTranslator, keyPreview: .dim)
             case "main-f2f-key-recording": MainView(translator: screenshotTranslator, faceToFace: true, keyPreview: .full)
             case "account": SettingsHomeView(model: app.makeAccountCenter())
             case "side-menu": MainView(translator: screenshotTranslator, opensMenu: true)
+            case let screen? where screen.hasPrefix("side-menu-"): MenuScreenshot(screen: screen)
             case "account-security": NavigationStack { AccountSecurityPage(model: app.makeAccountCenter()) }
             case "account-devices": HeldAccountCenter(app.makeAccountCenter()) { model in NavigationStack { AccountDevicesPage(model: model) } }
-            case "account-usage": NavigationStack { AccountUsagePage(model: app.makeAccountCenter()) }
+            case "account-usage": HeldAccountCenter(app.makeAccountCenter()) { model in NavigationStack { AccountUsagePage(model: model) } }
             // 用量统计（画布 C 版）：周、日（今天）、语言对详情周 / 日（中文 → 英语）。示例数据和画布同一个种子。
             // HeldAccountCenter 只建一次 model：RootView 重算 body 时换了 store，页面的 .task(id:) 不会重跑，截图会是空的。
             case "usage-stats": HeldAccountCenter(app.makeAccountCenter()) { model in NavigationStack { UsageStatsPage(store: model.stats) } }
@@ -85,6 +206,8 @@ struct RootView: View {
             case "archive-record": ArchiveScreen(store: app.history, initialRoute: .record("preview-port"), onClose: {})
             // 搜索结果（21:13456），预填「港口」。
             case "archive-search": ArchiveScreen(store: app.history, initialRoute: .search("港口"), onClose: {})
+            // 历史列表，底下写着同步的情况。
+            case "archive-list": ArchiveScreen(store: app.history, initialRoute: .list, onClose: {})
             case "archive-year": ArchiveScreen(store: app.history, initialRoute: .year(2026), onClose: {})
             // 项目（44:14714）：列表 21:14478、项目页 21:14655、新建 21:14534、移到项目 21:8862。
             case "projects": ProjectsScreen(store: app.history, onNewTranslation: { _ in }, onClose: {})
@@ -100,25 +223,37 @@ struct RootView: View {
             // 面对面翻译中（21:15858）：f2f-split 我方在说（和设计稿一样），f2f-split-far 对方在说。
             case "f2f-split": ConversationScreenshot(talking: .near)
             case "f2f-split-far": ConversationScreenshot(talking: .far)
+            // f2f-split-live 没人在说、没在录音，按住话筒会多出一句；录音停下会存进示例存档。
+            case "f2f-split-live": ConversationScreenshot(talking: .near, live: true, history: app.history)
+            case let screen? where screen.hasPrefix("f2f-lines-"): BoardScreenshot(screen: screen)
+            case let screen? where screen.hasPrefix("solo-lines-"): SoloScreenshot(screen: screen)
             default:
-                if app.isLoggedIn {
-                    MainView(translator: app.translator)
-                } else if showEmail {
-                    EmailLoginView(onBack: { showEmail = false })
-                } else {
-                    WelcomeView(onEmail: { showEmail = true })
-                }
+                LaunchFlow(isLoggedIn: app.isLoggedIn)
             }
         }
+        .watchesTaps()
+        .watchesKeyboard(isRoot: true)
+        .onAppear {
+            LaunchScreen.markDrawn()
+            LaunchScreen.scrollIfAsked()
+            #if PERF_PANEL
+            PerfPanel.shared.apply()
+            #endif
+        }
+        .task { await app.refreshPlanTable() }
         // 登录后取价格和当前订阅，并开始监听续订等外部交易。
         .task(id: app.isLoggedIn) {
             #if DEBUG || PREVIEW_BYPASS
             if app.previewGuest != nil { return }
             #endif
-            if app.isLoggedIn && forcedScreen == nil { await app.subscriptions.start() }
+            if app.isLoggedIn && forcedScreen == nil {
+                await app.rememberOwner()
+                // 换新手机登录后，菜单里的最近记录不用等打开存档才出来。
+                Task { await app.history.sync() }
+                Task { await app.preferences.sync() }
+                await app.subscriptions.start()
+            }
         }
-        .animation(.spring(response: 0.45, dampingFraction: 0.9), value: app.isLoggedIn)
-        .animation(.spring(response: 0.45, dampingFraction: 0.9), value: showEmail)
     }
 }
 
@@ -126,12 +261,138 @@ struct RootView: View {
 private struct ConversationScreenshot: View {
     @StateObject private var translator: TranslationController
 
-    init(talking: TranslationController.Side) {
-        _translator = StateObject(wrappedValue: TranslationController.conversationPreview(talking: talking))
+    init(talking: TranslationController.Side, live: Bool = false, history: HistoryStore? = nil) {
+        _translator = StateObject(wrappedValue: TranslationController.conversationPreview(talking: talking, live: live, history: history))
     }
 
     var body: some View {
         MainView(translator: translator, faceToFace: true, conversation: true)
+    }
+}
+
+/// 和画板逐屏对照：`f2f-lines-<几句>`，后面可以接 `at<第几句>`（两边都往回看到这一句）、`dial`（转盘展开）、
+/// `long`（最新一句高过半页）、`longpast`（第 3 句高过半页）、`grow`（最新一句慢慢变长到高过半页）、
+/// `near`、`far`（这一方正按着话筒）、`offer`（锁出来了）、`slide`（往锁那边滑）、`snap`（刚拉断）、`lock`（锁住了）、
+/// `touch`（结束时两边刚碰上）、`melt`（正往回吸）、`rec`（录音中）、`hour`（录满 100 分钟了）、`circle`（胶囊收成圆）和一种提示的名字，例如 `f2f-lines-7-offline`、`f2f-lines-24-at11`；
+/// `duo`（短频快）、`flip`（短频快、对方那半翻过来朝我）、`voice`（正在念最新一句译文）；
+/// `focus`（专注界面）、`fan`（小键展开着）、`hold`（按住商标键）、`push`（推到缩放键上了），例如 `f2f-lines-7-focus-fan`。
+private struct BoardScreenshot: View {
+    @StateObject private var translator: TranslationController
+    private let opensDial: Bool
+    private let notice: CapsuleNotice?
+    private let lock: TalkLock?
+    private let keys: KeyStage.Still
+    private let duo: DuoStage.Still?
+    private let seconds: Int
+
+    init(screen: String) {
+        let parts = screen.split(separator: "-").dropFirst(2).map(String.init)
+        duo = parts.contains("duo") || parts.contains("flip") ? DuoStage.Still(isDuo: true, isFlipped: parts.contains("flip"),
+            talking: parts.contains("near") ? .near : parts.contains("far") ? .far : nil) : nil
+        let isHolding = parts.contains("hold") || parts.contains("push")
+        keys = .init(isFocused: parts.contains("focus"), isOpen: isHolding || parts.contains("fan"),
+                     isHolding: isHolding, isPushed: parts.contains("push"))
+        seconds = parts.contains("hour") ? 6321 : 192
+        let moment = parts.compactMap(TalkLock.Moment.init(rawValue:)).first
+        let isOver = moment == .touch || moment == .melt
+        _translator = StateObject(wrappedValue: TranslationController.boardPreview(
+            count: parts.first.flatMap { Int($0) } ?? 7,
+            // 结束以后才往回融，那时已经没人在说。
+            talking: isOver ? nil : parts.contains("near") ? .near : parts.contains("far") ? .far : nil,
+            recording: parts.contains("rec"),
+            long: parts.contains("long") ? 0 : parts.contains("longpast") ? 2 : nil,
+            isThree: parts.contains("three"),
+            grows: parts.contains("grow"), waits: parts.contains("wait"), voices: parts.contains("voice")))
+        opensDial = parts.contains("dial")
+        lock = moment.map { TalkLock(showing: parts.contains("far") ? .far : .near, at: $0) }
+        notice = parts.compactMap { RootView.notice("main-notice-\($0)") }.first
+    }
+
+    var body: some View {
+        MainView(translator: translator, opensDial: opensDial, faceToFace: true, conversation: true, noticePreview: notice,
+                 lockPreview: lock, keysPreview: keys, clockSeconds: seconds, duoPreview: duo)
+    }
+}
+
+/// 单向翻译和画板逐屏对照：`solo-lines-<几句>`，后面可以接 `at<第几句>`（往回看到这一句）、`dial`（转盘展开）、
+/// `long`（最新一句很长）、`longpast`（第 3 句很长）、`grow`（最新一句慢慢变长）、`say`（麦克风开着）、
+/// `wait`（开着，下一句刚开口，三个点）、`rec`（开着并在录音）、`hour`（录满 100 分钟了）、`focus`（专注界面）和一种提示的名字，例如 `solo-lines-7-rec-offline`。
+private struct SoloScreenshot: View {
+    @StateObject private var translator: TranslationController
+    private let opensDial: Bool
+    private let notice: CapsuleNotice?
+    private let isFocused: Bool
+    private let seconds: Int
+
+    init(screen: String) {
+        let parts = screen.split(separator: "-").dropFirst(2).map(String.init)
+        _translator = StateObject(wrappedValue: TranslationController.soloPreview(
+            count: parts.first.flatMap { Int($0) } ?? 7,
+            talking: !Set(parts).isDisjoint(with: ["say", "wait", "rec"]),
+            recording: parts.contains("rec"),
+            long: parts.contains("long") ? 0 : parts.contains("longpast") ? 2 : nil,
+            grows: parts.contains("grow"),
+            waits: parts.contains("wait")))
+        opensDial = parts.contains("dial")
+        isFocused = parts.contains("focus")
+        seconds = parts.contains("hour") ? 6321 : 192
+        notice = parts.compactMap { RootView.notice("main-notice-\($0)") }.first
+    }
+
+    var body: some View {
+        MainView(translator: translator, opensDial: opensDial, noticePreview: notice, keysPreview: .init(isFocused: isFocused),
+                 clockSeconds: seconds)
+    }
+}
+
+/// 侧边菜单和画板逐屏对照：`side-menu-solo`、`side-menu-face`，后面可以接 `focus`、`rec` 和一种提示的名字；
+/// `side-menu-search`（搜「港口」）、`side-menu-search-none`（没有找到）。
+private struct MenuScreenshot: View {
+    @StateObject private var translator: TranslationController
+    private let isFace: Bool
+    private let isFocused: Bool
+    private let menu: MenuStage.Still
+    private let notice: CapsuleNotice?
+
+    init(screen: String) {
+        let parts = screen.split(separator: "-").dropFirst(2).map(String.init)
+        let isFace = parts.contains("face"), isSearching = parts.contains("search"), records = parts.contains("rec")
+        self.isFace = isFace
+        isFocused = parts.contains("focus")
+        menu = .init(isSearching: isSearching, query: !isSearching ? "" : parts.contains("none") ? "集装箱码头" : "港口")
+        notice = parts.compactMap { RootView.notice("main-notice-\($0)") }.first
+        _translator = StateObject(wrappedValue: isFace
+            ? .boardPreview(count: 7, talking: nil, recording: records, long: nil, grows: false)
+            : .soloPreview(count: isSearching ? 0 : 7, talking: !isSearching, recording: records, long: nil, grows: false, waits: false))
+    }
+
+    var body: some View {
+        MainView(translator: translator, faceToFace: isFace, opensMenu: true, conversation: isFace, noticePreview: notice,
+                 keysPreview: .init(isFocused: isFocused), menuPreview: menu, clockSeconds: 192)
+    }
+}
+
+/// 提示胶囊的截图：会话固定停在连接中或出错。
+private struct NoticeScreenshot: View {
+    @EnvironmentObject private var app: AppModel
+    @StateObject private var translator: TranslationController
+    private let conversation: Bool
+    /// 录音没存全、记录也没存上。
+    private let cutsBoth: Bool
+
+    init(phase: TranslationController.Phase, conversation: Bool = false, cutsBoth: Bool = false) {
+        _translator = StateObject(wrappedValue: {
+            let translator = TranslationController.preview(phase: phase, conversation: conversation)
+            if cutsBoth { translator.recordingOutcome = .cut }
+            return translator
+        }())
+        self.conversation = conversation
+        self.cutsBoth = cutsBoth
+    }
+
+    var body: some View {
+        MainView(translator: translator, faceToFace: conversation, conversation: conversation)
+            .onAppear { if cutsBoth { app.history.saveFailed = true } }
     }
 }
 
@@ -147,3 +408,16 @@ private struct HeldAccountCenter<Content: View>: View {
 
     var body: some View { content(model) }
 }
+
+#if DEBUG
+/// 由界面测试打开时，不把系统日志抄送到标准错误输出。
+/// 测试框架每比对一个元素就写一条，那头来不及读，主线程就卡着等，读一次屏要几十秒（52562921925）。
+enum TestLog {
+    static func quiet() {
+        // 界面测试打开时都带着语言参数；测试框架这时还没载进来，看不到它。
+        let info = ProcessInfo.processInfo
+        guard info.environment["OS_ACTIVITY_DT_MODE"] != nil, info.arguments.contains("-AppleLanguages") else { return }
+        freopen("/dev/null", "w", stderr)
+    }
+}
+#endif

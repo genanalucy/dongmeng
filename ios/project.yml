@@ -14,6 +14,8 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+    # 从哪个提交打出来的。打包时传 LT_COMMIT=<提交短号>，不传就是空的。
+    LT_COMMIT: ""
     TARGETED_DEVICE_FAMILY: "1"
 targets:
   LiveTrans:
@@ -29,11 +31,17 @@ targets:
         CFBundleDisplayName: LiveTrans
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
-        UILaunchScreen: {}
+        # 系统启动图：37 个橙点在整屏正中，App 一打开就从这里收成一点（见 LoginShow）。
+        UILaunchScreen:
+          UIColorName: LaunchPage
+          UIImageName: LaunchMark
+          UIImageRespectsSafeAreaInsets: false
         UIUserInterfaceStyle: Dark
+        # 高刷屏的 iPhone 上，自己逐帧画的动画（锁、状态胶囊）也能到 120 帧；不写会被系统压到 60。
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [audio]
-        NSMicrophoneUsageDescription: 实时翻译需要用麦克风收音，录音只用于翻译
+        NSMicrophoneUsageDescription: 实时翻译需要用麦克风收音。你点录音时，声音会存进这台手机
         NSSpeechRecognitionUsageDescription: 在存档里搜索时可以用语音说出关键词，语音只用于识别搜索词
         # 设计稿字体：Sora（拉丁）、思源黑体 / Noto Sans SC（中文）、Literata（问候语）。
         # 字重做成独立文件，避免可变字体默认落到 Thin。
@@ -45,8 +53,10 @@ targets:
           - NotoSansSC-Medium.ttf
           - NotoSansSC-Bold.ttf
           - Literata-Regular.ttf
+          - NotoSerifSC-Greetings.ttf
         # 后端地址。默认是同事 dongmeng 仓库的调试服务器，正式版改成自己的域名。
         LTAPIBaseURL: $(LT_API_BASE_URL)
+        LTCommit: $(LT_COMMIT)
     entitlements:
       path: App/LiveTrans.entitlements
       properties:
@@ -60,7 +70,10 @@ targets:
       configs:
         # 只给 Debug（模拟器和 CI）打开预览跳过登录。Release 归档不设这项，正式包里没有这段代码。
         Debug:
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG PREVIEW_BYPASS
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG PREVIEW_BYPASS PERF_PANEL
+        # 性能小窗只进测试包：打测试包时加 LT_EXTRA_CONDITIONS=PERF_PANEL，不加就没有那段代码。
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(LT_EXTRA_CONDITIONS)
     scheme:
       testTargets:
         - LiveTransUITests

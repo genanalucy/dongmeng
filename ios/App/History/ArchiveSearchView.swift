@@ -7,49 +7,85 @@ import LiveTransCore
 
 /// 存档顶栏「搜索」键、侧边菜单「搜索」进来的搜索页。只在本机记录里搜（同步拉下来的也在本机），不走后端：
 /// 标题、原文、译文、语言名（中文、英语）和代号（CHN、USA）都能搜。
-/// 没输入时和设计稿一样显示最近一个月的月历和记录；输入后按日期分组列出结果，新的在上，同一天里按时间先后。
+/// 没输入时显示最近一个月的月历，下面是选中那天的记录；输入后按日期分组列出结果，新的在上，同一天里按时间先后。
 struct ArchiveSearchView: View {
     @ObservedObject var store: HistoryStore
     var onClose: () -> Void
     var open: (ArchiveRoute) -> Void
 
+    /// 时间轴里最后看的那天：看完回来，月历选它。
+    var viewedDay: ViewedDay?
+
     @State private var query: String
     private let startsWithQuery: Bool
+    /// 只在第一次进来时弹键盘，看完一条回来不再弹。
+    @State private var hasShown = false
     @FocusState private var focused: Bool
+    @State private var pickedDay: Date?
     @StateObject private var dictation = SearchDictation()
     @Environment(\.archiveUnit) private var u
     @Environment(\.archiveMicBusy) private var micBusy
+    @Environment(\.openURL) private var openURL
 
-    init(store: HistoryStore, initialQuery: String, onClose: @escaping () -> Void, open: @escaping (ArchiveRoute) -> Void) {
+    init(store: HistoryStore, initialQuery: String, viewedDay: ViewedDay? = nil, onClose: @escaping () -> Void,
+         open: @escaping (ArchiveRoute) -> Void) {
         self.store = store
+        self.viewedDay = viewedDay
         self.onClose = onClose
         self.open = open
         _query = State(initialValue: initialQuery)
         startsWithQuery = !initialQuery.isEmpty
     }
 
+    /// 点开一条之前先收键盘：不然系统记着，返回时又把它弹出来。
+    private func show(_ route: ArchiveRoute) {
+        focused = false
+        open(route)
+    }
+
     private var calendar: Calendar { ArchiveData.calendar }
     private var needle: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        let entries = ArchiveData.entries(store.library)
-        VStack(spacing: 0) {
-            header
-            ScrollView {
+        let entries = store.archive
+        ScrollView {
+            ZStack(alignment: .top) {
                 if needle.isEmpty {
-                    recentMonth(entries)
+                    recentMonth(entries).transition(.opacity)
                 } else {
-                    results(Self.matches(entries, library: store.library, query: needle))
+                    results(Self.matches(entries.entries, library: store.library, query: needle)).transition(.opacity)
                 }
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.immediately)
-            .overlay(alignment: .bottom) { ArchiveBottomFade() }
+            .animation(LT.Motion.quick, value: needle.isEmpty)
         }
+        .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.immediately)
+        .overlay(alignment: .bottom) { ArchiveBottomFade() }
+        .edgeHeader(.archive(u, nil)) { header }
         .background(LT.Color.page.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { if !startsWithQuery { focused = true } }
+        .onAppear {
+            if !hasShown, !startsWithQuery { focused = true }
+            hasShown = true
+        }
+        .onChange(of: viewedDay) { _, viewed in pickedDay = viewed?.day }
         .onDisappear { dictation.stop() }
+        // 自己打字了就不再听，免得识别结果盖掉刚打的字。
+        .onChange(of: focused) { _, typing in if typing { dictation.cancel() } }
+        .alert(dictation.problem?.title ?? "", isPresented: Binding(get: { dictation.problem != nil },
+                                                                   set: { if !$0 { dictation.problem = nil } }),
+               presenting: dictation.problem) { problem in
+            if problem == .denied {
+                Button("去设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("好", role: .cancel) {}
+            }
+        } message: { problem in
+            Text(problem.detail)
+        }
     }
 
     // MARK: 头部（21:12501）：搜索栏 + 关闭键，和存档顶栏同一行、同一套 44pt
@@ -59,13 +95,14 @@ struct ArchiveSearchView: View {
             HStack(spacing: 12 * u) {
                 FigmaIcon.search().frame(width: 24 * u, height: 24 * u)
                 TextField("", text: $query, prompt: Text("搜索主题、语言或代号").foregroundStyle(LT.Color.placeholder))
-                    .font(LTFont.hanFixed(17 * u))
+                    .font(LTFont.hanFixed(17 * u, .medium))
                     .foregroundStyle(LT.Color.text)
                     .tint(LT.Color.accent)
                     .focused($focused)
                     .submitLabel(.search)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                    .accessibilityLabel("搜索主题、语言或代号")
                     .accessibilityIdentifier("archive.search.field")
                 Button {
                     focused = false
@@ -85,12 +122,16 @@ struct ArchiveSearchView: View {
             }
             .padding(.leading, 16 * u)
             .frame(height: ArchiveTopBarMetrics.key)
-            .background(Capsule().fill(LT.Color.sheet))
-            .overlay(Capsule().strokeBorder(LT.Color.pressed, lineWidth: 1))
-            .contentShape(Capsule())
+            .background(Capsule(style: .circular).fill(LT.Color.sheet))
+            .overlay(Capsule(style: .circular).strokeBorder(LT.Color.pressed, lineWidth: 1))
+            .contentShape(Capsule(style: .circular))
             .onTapGesture { focused = true }
 
-            Button(action: onClose) {
+            Button {
+                // 键盘和这一页一起走，不等这一页淡完才落。
+                focused = false
+                Keyboard.leave(onClose)
+            } label: {
                 FigmaIcon.close()
                     .frame(width: 26 * u, height: 26 * u)
                     .frame(width: ArchiveTopBarMetrics.key, height: ArchiveTopBarMetrics.key)
@@ -103,22 +144,31 @@ struct ArchiveSearchView: View {
         }
         .padding(.horizontal, ArchiveTopBarMetrics.inset)
         .padding(.top, ArchiveTopBarMetrics.topPadding)
-        .padding(.bottom, 9 * u)
+        // 和存档顶栏一样高（75），下面的内容从同一条线开始。
+        .padding(.bottom, max(75 * u - ArchiveTopBarMetrics.key - ArchiveTopBarMetrics.topPadding, 0))
     }
 
     // MARK: 没输入：最近一个月（21:12478）
 
-    private func recentMonth(_ entries: [ArchiveEntry]) -> some View {
-        let month = ArchiveData.monthStart(entries.first?.start ?? Date())
+    private func recentMonth(_ entries: ArchiveIndex) -> some View {
+        let month = ArchiveData.monthStart(entries.entries.first?.start ?? store.now)
+        let picked = pickedDay.flatMap { ArchiveData.monthStart($0) == month ? $0 : nil }
+        let day = picked ?? ArchiveData.defaultDay(in: month, today: store.now, entries: entries.entries)
         return VStack(alignment: .leading, spacing: 0) {
-            Text(verbatim: "\(calendar.component(.month, from: month))月")
-                .font(LTFont.soraFixed(34 * u, .semibold))
-                .foregroundStyle(LT.Color.text)
-                .padding(.top, 38 * u)
+            ArchiveMonthTitle(month: calendar.component(.month, from: month), top: 38)
                 .padding(.leading, 26 * u)
                 .padding(.bottom, 21 * u)
-            MonthGrid(month: month, entries: entries, open: open)
-            MonthRecordList(month: month, entries: entries, open: open)
+                .accessibilityAddTraits(.isHeader)
+                .edgeBlurred()
+            MonthGrid(month: month, today: store.now, selected: day, entries: entries, open: { route in TapGuard.tap { show(route) } }) { picked in
+                TapGuard.tap {
+                    // 键盘会挡住下面的记录。
+                    focused = false
+                    pickedDay = picked
+                }
+            }
+            .edgeBlurred()
+            DayRecordList(day: day, entries: entries, note: store.cloudNote, open: show)
                 .padding(.top, 11 * u)
                 .padding(.bottom, 120 * u)
         }
@@ -146,14 +196,18 @@ struct ArchiveSearchView: View {
                     .padding(.leading, 26 * u)
                     .padding(.bottom, 9.5 * u)
                     .accessibilityIdentifier("archive.search.count")
+                    .edgeBlurred()
                 ForEach(days, id: \.key) { group in
-                    dayHeader(group.key)
+                    dayHeader(group.key).edgeBlurred()
                     ForEach(group.value.sorted { $0.start < $1.start }) { entry in
-                        Button { open(.record(entry.id)) } label: { ArchiveRecordRow(entry: entry) }
+                        let hit = Self.hit(entry, library: store.library, query: needle)
+                        Button { TapGuard.tap { show(.record(entry.id)) } } label: { ArchiveRecordRow(entry: entry, hit: hit) }
                             .buttonStyle(LTPressStyle())
-                            .accessibilityLabel(entry.title)
-                            .accessibilityValue("\(ArchiveData.monthDay(entry.start)) \(ArchiveData.time(entry.start))，\(entry.minutes) 分钟")
+                            .accessibilityLabel(entry.listTitle)
+                            .accessibilityValue(entry.spoken("\(ArchiveData.monthDay(entry.start)) \(ArchiveData.time(entry.start))，\(entry.minutes) 分钟"
+                                                             + (hit.map { "，对话里有：\($0.text)" } ?? "")))
                             .accessibilityIdentifier("archive.search.result")
+                            .edgeBlurred()
                     }
                 }
             }
@@ -183,7 +237,13 @@ struct ArchiveSearchView: View {
 
     // MARK: 匹配
 
-    /// 标题、原文、译文、语言 id 用记录库自己的搜索；再加上语言代号（CHN）和语言名（中文、英语）。
+    /// 标题里没有搜的词、是对话里的一句搜到的，带出那一句（画板 SearchLine）。标题里看得到的不用再带。
+    static func hit(_ entry: ArchiveEntry, library: HistoryLibrary, query: String) -> HistorySearchHit? {
+        guard !SearchText.contains(entry.listTitle, query) else { return nil }
+        return library.session(entry.id)?.searchHit(query)
+    }
+
+    /// 标题、原文、译文、语言 id 用记录库自己的搜索；再加上语言代号（CHN）和语言名（中文、英语、English）。
     static func matches(_ entries: [ArchiveEntry], library: HistoryLibrary, query: String) -> [ArchiveEntry] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
@@ -191,9 +251,7 @@ struct ArchiveSearchView: View {
         return entries.filter { entry in
             if textHits.contains(entry.id) { return true }
             return entry.codes.contains { code in
-                if code.localizedCaseInsensitiveContains(needle) { return true }
-                let name = DialLanguage.all.first { $0.code == code }?.name
-                return name?.localizedCaseInsensitiveContains(needle) == true
+                DialLanguage.all.first { $0.code == code }?.matches(needle) ?? SearchText.contains(code, needle)
             }
         }
     }
@@ -218,11 +276,30 @@ extension EnvironmentValues {
 /// 第一次用会弹系统的语音识别和麦克风授权；没授权或识别不可用时什么也不做。
 @MainActor
 final class SearchDictation: ObservableObject {
+    /// 点了却听不了的原因。
+    enum Problem {
+        case denied, unavailable
+
+        var title: String { self == .denied ? "还不能用语音输入" : "语音输入暂时用不了" }
+        var detail: String {
+            self == .denied ? "请在设置里打开「麦克风」和「语音识别」。" : "请检查网络后再试，也可以直接打字搜索。"
+        }
+    }
+
+    /// 还没开口时多等一会儿；说完停 1.5 秒就收。
+    private static let patience: TimeInterval = 5
+    private static let pause: TimeInterval = 1.5
+
     @Published private(set) var listening = false
+    @Published var problem: Problem?
+    /// 正在等系统的权限框。离开这一页就作废，免得回来后自己开始收音。
+    private var asking: UUID?
 
     private let engine = AVAudioEngine()
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    /// 最近一次听的。停下以后它的最后一次修正还收，再早的不收。
+    private var latest: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var silence: DispatchWorkItem?
 
@@ -231,13 +308,34 @@ final class SearchDictation: ObservableObject {
             stop()
             return
         }
+        guard asking == nil else { return }
+        // 刚在系统弹框里选了不允许的，不再追着提示一次。
+        let wasDenied = Self.isDenied
+        let id = UUID()
+        asking = id
         Task {
-            guard await Self.authorized(), let recognizer, recognizer.isAvailable else { return }
-            start(recognizer, onText: onText)
+            let allowed = await Self.authorized()
+            guard asking == id else { return }
+            asking = nil
+            guard allowed else {
+                if wasDenied { problem = .denied }
+                return
+            }
+            guard let recognizer, recognizer.isAvailable, start(recognizer, onText: onText) else {
+                problem = .unavailable
+                return
+            }
         }
     }
 
+    /// 不要后面的结果了：自己开始打字，晚到的识别结果不能盖掉刚打的字。
+    func cancel() {
+        latest = nil
+        stop()
+    }
+
     func stop() {
+        asking = nil
         silence?.cancel()
         silence = nil
         guard listening else { return }
@@ -251,6 +349,12 @@ final class SearchDictation: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    /// 之前就关掉了其中一项，系统不会再问。
+    private static var isDenied: Bool {
+        [.denied, .restricted].contains(SFSpeechRecognizer.authorizationStatus())
+            || AVAudioApplication.shared.recordPermission == .denied
+    }
+
     private static func authorized() async -> Bool {
         let speech = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
@@ -259,13 +363,13 @@ final class SearchDictation: ObservableObject {
         return await AVAudioApplication.requestRecordPermission()
     }
 
-    private func start(_ recognizer: SFSpeechRecognizer, onText: @escaping (String) -> Void) {
+    private func start(_ recognizer: SFSpeechRecognizer, onText: @escaping (String) -> Void) -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.record, mode: .measurement, options: .duckOthers)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
-            return
+            return false
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -276,19 +380,22 @@ final class SearchDictation: ObservableObject {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            return
+            return false
         }
         self.request = request
+        latest = request
         listening = true
-        armSilence()
-        task = Self.recognize(recognizer, request) { [weak self] text, done in
-            guard let self else { return }
+        armSilence(after: Self.patience)
+        task = Self.recognize(recognizer, request) { [weak self, weak request] text, done in
+            guard let self, let request, self.latest === request else { return }
+            let isCurrent = self.request === request
             if let text, !text.isEmpty {
                 onText(text)
-                self.armSilence()
+                if isCurrent { self.armSilence(after: Self.pause) }
             }
-            if done { self.stop() }
+            if done, isCurrent { self.stop() }
         }
+        return true
     }
 
     /// 录音回调在音频线程上跑，不能带主线程隔离，所以放在 nonisolated 里装。
@@ -309,11 +416,11 @@ final class SearchDictation: ObservableObject {
         }
     }
 
-    /// 1.5 秒没有新的识别结果就停。
-    private func armSilence() {
+    /// 这么久没有新的识别结果就停。
+    private func armSilence(after seconds: TimeInterval) {
         silence?.cancel()
         let item = DispatchWorkItem { [weak self] in Task { @MainActor in self?.stop() } }
         silence = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 }

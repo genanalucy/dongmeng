@@ -93,6 +93,49 @@ public struct AccountOverview: Decodable, Equatable, Sendable {
     }
 }
 
+/// GET /account/quota：这一期套餐用了多少。旧服务器没有这个接口，会回 404；字段见 docs/handoff/STATUS-BACKEND-CONTRACT.md。
+/// 没有上限的那一项不给（或给 0）。
+public struct AccountQuota: Decodable, Equatable, Sendable {
+    public var plan: String?
+    public var periodStart: Date?
+    public var periodEnd: Date?
+    /// 本期一共、已经用了多少秒。
+    public var secondsTotal: Int?
+    public var secondsUsed: Int?
+    /// 旧字段。名字叫 credits，目前装的也是秒，不能直接显示。
+    public var creditsTotal: Int?
+    public var creditsUsed: Int?
+    public var weeklySecondsTotal: Int?
+    public var weeklySecondsUsed: Int?
+
+    public init(plan: String? = nil, periodStart: Date? = nil, periodEnd: Date? = nil, secondsTotal: Int? = nil,
+                secondsUsed: Int? = nil, creditsTotal: Int? = nil, creditsUsed: Int? = nil, weeklySecondsTotal: Int? = nil, weeklySecondsUsed: Int? = nil) {
+        self.plan = plan
+        self.periodStart = periodStart
+        self.periodEnd = periodEnd
+        self.secondsTotal = secondsTotal
+        self.secondsUsed = secondsUsed
+        self.creditsTotal = creditsTotal
+        self.creditsUsed = creditsUsed
+        self.weeklySecondsTotal = weeklySecondsTotal
+        self.weeklySecondsUsed = weeklySecondsUsed
+    }
+
+    /// 本期的秒数：先看 seconds_*，服务器还没有这两个字段再看 credits_*。没有上限时服务器不给 total。
+    var period: (used: Int?, total: Int?) {
+        secondsUsed != nil || secondsTotal != nil ? (secondsUsed, secondsTotal) : (creditsUsed, creditsTotal)
+    }
+
+    /// 用了百分之多少：两项里先用完的那一项。往下取整，真的用完才是 100；都没有上限是 nil。
+    public var usedPercent: Int? {
+        func percent(_ used: Int?, _ total: Int?) -> Int? {
+            guard let used, let total, total > 0 else { return nil }
+            return used >= total ? 100 : Int(Double(max(used, 0)) / Double(total) * 100)
+        }
+        return [percent(period.used, period.total), percent(weeklySecondsUsed, weeklySecondsTotal)].compactMap { $0 }.max()
+    }
+}
+
 /// GET /account/usage 的一行：一次翻译会话的时长和语言。
 public struct AccountUsageItem: Decodable, Equatable, Sendable, Identifiable {
     public var sessionId: String
@@ -229,6 +272,15 @@ extension CloudAPIClient {
 
     public func accountOverview() async throws -> AccountOverview {
         try await send("account/overview", method: "GET", body: Optional<String>.none)
+    }
+
+    /// 套餐用量。服务器还没有这个接口（404）时是 nil。
+    public func accountQuota() async throws -> AccountQuota? {
+        do {
+            return try await send("account/quota", method: "GET", body: Optional<String>.none)
+        } catch let error as CloudAPIError where error.statusCode == 404 {
+            return nil
+        }
     }
 
     /// 分页取翻译会话记录。后端要求两个参数都带：limit 1...50，offset ≥ 0。

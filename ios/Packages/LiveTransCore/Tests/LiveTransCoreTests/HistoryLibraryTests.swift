@@ -1,7 +1,7 @@
 import XCTest
 @testable import LiveTransCore
 
-/// 合并规则照安卓端 `LocalHistoryRepository`：本机删除优先、标题按更新时间、满了不再写。
+/// 合并规则照安卓端 `LocalHistoryRepository`：本机删除优先、标题按更新时间。云端满了的见 `HistorySyncTests`。
 final class HistoryLibraryTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_796_515_200)
 
@@ -35,6 +35,17 @@ final class HistoryLibraryTests: XCTestCase {
         XCTAssertEqual(library.sessions[0].turns.map(\.sourceText), ["一", "二改"])
         XCTAssertEqual(library.sessions[0].displayTitle, "面对面翻译")
         XCTAssertEqual(library.outbox.map(\.kind), [.turnUpsert, .turnUpsert, .turnUpsert])
+    }
+
+    func testOtherLanguagesSkipHomeAndRepeats() {
+        func turn(_ id: String, _ source: String, _ target: String) -> HistoryTurnRecord {
+            HistoryTurnRecord(id: id, sourceLanguage: source, targetLanguage: target, sourceText: "a", translatedText: "b", completedAt: t0)
+        }
+        let session = HistorySessionRecord(kind: .faceToFace, createdAt: t0,
+                                           turns: [turn("1", "fr", "zh"), turn("2", "zh", "fr"), turn("3", "zh", "en")])
+        XCTAssertEqual(session.otherLanguages(home: "zh"), ["fr", "en"])
+        XCTAssertEqual(session.otherLanguages(home: "en"), ["fr", "zh"])
+        XCTAssertEqual(HistorySessionRecord(kind: .solo, createdAt: t0).otherLanguages(home: "zh"), [])
     }
 
     func testNewestSessionFirst() {
@@ -100,23 +111,56 @@ final class HistoryLibraryTests: XCTestCase {
         XCTAssertEqual(library.session("r")?.createdAt, t0.addingTimeInterval(-300))
     }
 
-    func testOlderRemoteTitleDoesNotOverrideNewerLocalTitle() throws {
+    /// 别的设备删掉的会话和项目：本机还没推的修改一起丢掉，不然服务器一直拒绝，后面的都推不上去。
+    func testRemoteDeleteDropsPendingEdits() throws {
+        var library = HistoryLibrary()
+        library.record(turn("t", "一"), sessionId: "s", kind: .solo, startedAt: t0)
+        library.record(turn("k", "留着"), sessionId: "keep", kind: .solo, startedAt: t0)
+        let project = try XCTUnwrap(library.createProject(name: "项目", color: 1, sourceLanguage: nil, targetLanguage: nil))
+        library.move("keep", to: project.id)
+        library.acknowledge(library.outbox)
+        library.rename("s", to: "新标题", at: t0)
+        library.rename("keep", to: "还在", at: t0)
+        library.move("keep", to: nil)
+        library.move("keep", to: project.id)
+        library.apply(try page(#"{"changes":[{"cursor":6,"session":{"id":"s","created_at":"2026-12-06T00:00:00Z","deleted_at":"2026-12-07T00:00:00Z"}},{"cursor":7,"project":{"id":"\#(project.id)","created_at":"2026-12-06T00:00:00Z","updated_at":"2026-12-07T00:00:00Z","deleted_at":"2026-12-07T00:00:00Z"}}],"next_cursor":7,"has_more":false}"#), includesProjects: true)
+        XCTAssertNil(library.session("s"))
+        XCTAssertEqual(library.outbox.map(\.kind), [.titlePatch])
+        XCTAssertEqual(library.outbox.first?.sessionId, "keep")
+    }
+
+    /// 改了还没推上去时以本机为准；推上去以后听云端的，手机的钟快了也一样。
+    func testPendingTitleWinsUntilPushed() throws {
         var library = HistoryLibrary()
         library.record(turn("t", "一"), sessionId: "s", kind: .solo, startedAt: t0)
         library.rename("s", to: "本机标题", at: t0.addingTimeInterval(100))
         library.apply(try page(#"{"changes":[{"cursor":3,"session":{"id":"s","created_at":"2026-12-06T00:00:00Z","title":"旧标题","title_updated_at":"2026-12-06T00:00:50Z"}}],"next_cursor":3,"has_more":false}"#))
         XCTAssertEqual(library.session("s")?.title, "本机标题")
+        library.acknowledge(library.outbox)
+        // 本机记的改名时间比真的晚了一小时。
+        library.rename("s", to: "钟快的手机改的", at: t0.addingTimeInterval(3600))
+        library.acknowledge(library.outbox)
         library.apply(try page(#"{"changes":[{"cursor":4,"session":{"id":"s","created_at":"2026-12-06T00:00:00Z","title":"新标题","title_updated_at":"2026-12-06T00:10:00Z"}}],"next_cursor":4,"has_more":false}"#))
         XCTAssertEqual(library.session("s")?.title, "新标题")
     }
 
-    func testQuotaExceededStopsRecordingUntilSomethingIsDeleted() {
+    /// 云端满了照样记，也照样排队（2026-12-27 Ralph 定）；知道腾出地方之前，句子先不推。
+    func testFullCloudStillRecords() {
         var library = HistoryLibrary()
         library.record(turn("t", "一"), sessionId: "s", kind: .solo, startedAt: t0)
-        library.quotaExceeded = true
-        XCTAssertFalse(library.record(turn("t2", "二"), sessionId: "s2", kind: .solo, startedAt: t0))
+        library.acknowledge(library.outbox)
+        library.record(turn("t2", "二"), sessionId: "s2", kind: .solo, startedAt: t0)
+        library.markFull()
+        XCTAssertTrue(library.record(turn("t3", "三"), sessionId: "s2", kind: .solo, startedAt: t0))
+        XCTAssertEqual(library.session("s2")?.turns.count, 2)
+        XCTAssertEqual(library.unsyncedTurnCount, 2)
+        XCTAssertTrue(library.nextBatch(includesProjects: true).isEmpty)
         library.delete("s")
-        XCTAssertTrue(library.record(turn("t3", "三"), sessionId: "s3", kind: .solo, startedAt: t0))
+        XCTAssertTrue(library.quotaExceeded, "删的还没推上去，云端还满着")
+        let deletion = library.nextBatch(includesProjects: true)
+        XCTAssertEqual(deletion.map(\.kind), [.sessionDelete])
+        library.acknowledge(deletion)
+        XCTAssertEqual(library.nextBatch(includesProjects: true).map(\.turnId), ["t2", "t3"])
     }
 
     func testAcknowledgeRemovesOnlySentOperations() {
@@ -143,6 +187,55 @@ final class HistoryLibraryTests: XCTestCase {
         XCTAssertEqual(library.visibleSessions(matching: "EN").count, 1)
         XCTAssertEqual(library.visibleSessions(matching: "面对面").count, 1)
         XCTAssertTrue(library.visibleSessions(matching: "机场").isEmpty)
+    }
+
+    func testSearchIgnoresAccentsAndWidth() {
+        var library = HistoryLibrary()
+        library.record(turn("t", "Un café à Hải Phòng, ＡＢＣ 仓库"), sessionId: "s", kind: .solo, startedAt: t0)
+        for word in ["cafe", "CAFÉ", "hai phong", "abc", "ＡＢＣ"] {
+            XCTAssertEqual(library.visibleSessions(matching: word).count, 1, word)
+        }
+        XCTAssertEqual(library.session("s")?.searchHit("cafe")?.match, "café")
+        XCTAssertTrue(library.visibleSessions(matching: "caff").isEmpty)
+    }
+
+    func testDeleteAllKeepsTheOneBeingRecorded() {
+        var library = HistoryLibrary()
+        library.record(turn("a", "一"), sessionId: "live", kind: .solo, startedAt: t0)
+        library.record(turn("b", "二"), sessionId: "old", kind: .solo, startedAt: t0)
+        library.deleteAll(except: "live")
+        XCTAssertEqual(library.visibleSessions().map(\.id), ["live"])
+        // 接着说的话还存得进去。
+        XCTAssertTrue(library.record(turn("c", "三"), sessionId: "live", kind: .solo, startedAt: t0))
+        XCTAssertFalse(library.record(turn("d", "四"), sessionId: "old", kind: .solo, startedAt: t0))
+        library.deleteAll()
+        XCTAssertTrue(library.visibleSessions().isEmpty)
+    }
+
+    func testSearchHitShowsTheSentence() {
+        func hit(_ texts: [String], _ query: String) -> HistorySearchHit? {
+            let turns = texts.enumerated().map { turn("t\($0.offset)", $0.element) }
+            return HistorySessionRecord(kind: .solo, createdAt: t0, title: "清关", turns: turns).searchHit(query)
+        }
+        let first = hit(["船期确认了吗？", "这批货在海关抽查", "海关放行了"], " 海关 ")
+        XCTAssertEqual(first?.before, "这批货在")
+        XCTAssertEqual(first?.match, "海关")
+        XCTAssertEqual(first?.after, "抽查")
+        // 只有标题、语言对得上时没有这一句。
+        XCTAssertNil(hit(["船期确认了吗？"], "清关"))
+        XCTAssertNil(hit(["船期确认了吗？"], "  "))
+        // 换行并成一行；大小写不一样也算，显示句子里的写法。
+        XCTAssertEqual(hit(["第一行\nABC 仓库"], "abc")?.text, "第一行 ABC 仓库")
+        XCTAssertEqual(hit(["第一行\nABC 仓库"], "abc")?.match, "ABC")
+    }
+
+    func testSearchHitCutsALongLeadIn() {
+        let chinese = HistorySearchHit("我们昨天已经把所有的文件都交给了货代，他们说海关还要再看一遍", matching: "海关")
+        XCTAssertEqual(chinese?.before, "…都交给了货代，他们说")
+        XCTAssertEqual(chinese?.after, "还要再看一遍")
+        let english = HistorySearchHit("Please remember to tell the truck driver that the container is late", matching: "Container")
+        XCTAssertEqual(english?.before, "…driver that the ")
+        XCTAssertEqual(english?.match, "container")
     }
 
     // MARK: 项目
@@ -225,6 +318,34 @@ final class HistoryLibraryTests: XCTestCase {
         XCTAssertEqual(library.outbox.map(\.kind), [.sessionDelete])
         XCTAssertTrue(library.projects.isEmpty)
         XCTAssertEqual(library.cursor, 3)
+    }
+
+    /// 排着的句子都推上去（或者都删掉）了，才算不满。
+    func testFullEndsWhenNothingWaits() {
+        var library = HistoryLibrary()
+        library.markFull()
+        XCTAssertFalse(library.quotaExceeded, "没有等着的句子")
+        library.record(turn("t1", "一"), sessionId: "s", kind: .solo, startedAt: t0)
+        library.record(turn("t2", "二"), sessionId: "s", kind: .solo, startedAt: t0)
+        library.markFull()
+        library.acknowledge(Array(library.outbox.prefix(1)))
+        XCTAssertTrue(library.quotaExceeded)
+        library.delete("s")
+        XCTAssertFalse(library.quotaExceeded)
+    }
+
+    /// 服务器不收的那一条不再推，别的照常排着，本机的内容还在。
+    func testSkippingARefusedOperationKeepsTheRest() {
+        var library = HistoryLibrary()
+        library.record(turn("t1", "一"), sessionId: "s", kind: .solo, startedAt: t0)
+        library.record(turn("t2", "二"), sessionId: "s", kind: .solo, startedAt: t0)
+        let ids = library.outbox.map(\.operationId)
+        XCTAssertGreaterThan(ids.count, 1)
+        XCTAssertTrue(library.skip(ids[0]))
+        XCTAssertEqual(library.outbox.map(\.operationId), Array(ids.dropFirst()))
+        XCTAssertFalse(library.skip(ids[0]), "队列里没有了")
+        XCTAssertEqual(library.unsyncedTurnCount, 2, "不收的那句也没到云端")
+        XCTAssertEqual(library.sessions.first?.turns.count, 2)
     }
 
     func testLibraryRoundTripsThroughJSON() throws {

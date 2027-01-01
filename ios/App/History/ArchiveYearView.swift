@@ -17,31 +17,38 @@ struct ArchiveYearView: View {
     @State private var shownYear: Int?
     @State private var turn = StatsPageTurn()
     @State private var dragOffset: CGFloat = 0
+    @State private var swipe = SwipeGuard()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.archiveKeyCenter) private var keyCenter
     @Environment(\.archiveUnit) private var u
 
     private var calendar: Calendar { ArchiveData.calendar }
 
     var body: some View {
         let year = shownYear ?? initialYear
-        let recordDays = Set(ArchiveData.entries(store.library).map { calendar.startOfDay(for: $0.start) })
-        VStack(spacing: 0) {
+        let recordDays = store.archive.days
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                header(year).edgeBlurred()
+                YearGrid(year: year, today: store.now, recordDays: recordDays) { month in
+                    if swipe.allowsTap { TapGuard.tap { onPick(month) } }
+                }
+                    .equatable()
+                    .id(year)
+                    .statsSlide(trigger: turn.n, direction: turn.dir, drag: dragOffset)
+                    .edgeBlurred()
+                    .padding(.top, 29 * u)
+                    .padding(.bottom, 120 * u)
+            }
+            .pageSwipe(offset: swipe.watching($dragOffset)) { step in go(to: year + step, from: year) }
+        }
+        .scrollIndicators(.hidden)
+        .overlay(alignment: .bottom) { ArchiveBottomFade() }
+        .overlay(alignment: .bottomLeading) { todayButton(year) }
+        .edgeHeader(.archive(u, keyCenter)) {
             ArchiveTopBar(backAccessibility: "返回月历", backId: "archive.year.back", onBack: onBack) {
                 ArchiveListKeys(open: open)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header(year)
-                    YearGrid(year: year, recordDays: recordDays, onPick: onPick)
-                        .id(year)
-                        .statsSlide(trigger: turn.n, direction: turn.dir, drag: dragOffset)
-                        .padding(.top, 29 * u)
-                        .padding(.bottom, 120 * u)
-                }
-                .pageSwipe(offset: $dragOffset) { step in go(to: year + step, from: year) }
-            }
-            .scrollIndicators(.hidden)
-            .overlay(alignment: .bottom) { ArchiveBottomFade() }
-            .overlay(alignment: .bottomLeading) { todayButton(year) }
         }
         .background(LT.Color.page.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
@@ -54,11 +61,15 @@ struct ArchiveYearView: View {
             Text(verbatim: "\(year)")
                 .font(LTFont.soraFixed(48 * u, .semibold))
                 .foregroundStyle(LT.Color.accent)
+                .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(year)))
+                .animation(LT.Motion.appear, value: year)
                 .frame(height: 55 * u, alignment: .leading)
                 .padding(.leading, 4 * u)
                 .accessibilityLabel(Text(verbatim: "\(year)年"))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("archive.year.title")
+                .accessibilityAction(named: "上一年") { go(to: year - 1, from: year) }
+                .accessibilityAction(named: "下一年") { go(to: year + 1, from: year) }
             LT.Color.hairline.frame(height: 1)
         }
         .padding(.horizontal, 22 * u)
@@ -67,26 +78,15 @@ struct ArchiveYearView: View {
 
     /// 「今天」（20:7263）：82×52 胶囊，高度和顶部键一样按 44pt。不在今年时换到今年，已经在今年就回到这个月的月历。
     private func todayButton(_ year: Int) -> some View {
-        Button {
-            let today = Date()
+        ArchiveTodayKey(id: "archive.year.today") {
+            let today = store.now
             let thisYear = calendar.component(.year, from: today)
             if year == thisYear {
                 onPick(ArchiveData.monthStart(today))
             } else {
                 go(to: thisYear, from: year)
             }
-        } label: {
-            Text("今天")
-                .font(LTFont.hanFixed(16 * u))
-                .foregroundStyle(LT.Color.text)
-                .frame(width: 82 * u, height: ArchiveTopBarMetrics.key)
-                .archiveKeyBackground(Capsule())
-                .contentShape(Capsule())
         }
-        .buttonStyle(LTPressStyle())
-        .padding(.leading, 36 * u)
-        .padding(.bottom, 12 * u)
-        .accessibilityIdentifier("archive.year.today")
     }
 
     private func go(to year: Int, from current: Int) {
@@ -97,18 +97,24 @@ struct ArchiveYearView: View {
 }
 
 /// 12 个月：三列（147 宽，间隔 20），每季度一行（行距 198）。
-private struct YearGrid: View {
+private struct YearGrid: View, Equatable {
     let year: Int
+    let today: Date
     let recordDays: Set<Date>
     var onPick: (Date) -> Void
     @Environment(\.archiveUnit) private var u
+
+    /// 左右滑时整块只是挪位置，三百多个日期不用重画。
+    nonisolated static func == (a: YearGrid, b: YearGrid) -> Bool {
+        a.year == b.year && ArchiveData.calendar.isDate(a.today, inSameDayAs: b.today) && a.recordDays == b.recordDays
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(0..<4, id: \.self) { quarter in
                 HStack(alignment: .top, spacing: 20 * u) {
                     ForEach(1...3, id: \.self) { column in
-                        MiniMonth(year: year, month: quarter * 3 + column, recordDays: recordDays, onPick: onPick)
+                        MiniMonth(year: year, month: quarter * 3 + column, today: today, recordDays: recordDays, onPick: onPick)
                     }
                 }
                 .frame(height: 198 * u, alignment: .top)
@@ -122,6 +128,7 @@ private struct YearGrid: View {
 private struct MiniMonth: View {
     let year: Int
     let month: Int
+    let today: Date
     let recordDays: Set<Date>
     var onPick: (Date) -> Void
     @Environment(\.archiveUnit) private var u
@@ -133,7 +140,7 @@ private struct MiniMonth: View {
         let count = calendar.range(of: .day, in: .month, for: start)?.count ?? 30
         // 周一开头：这个月 1 号前面空几格。
         let lead = (calendar.component(.weekday, from: start) - calendar.firstWeekday + 7) % 7
-        let today = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: self.today)
         let isCurrent = calendar.isDate(start, equalTo: today, toGranularity: .month)
         let days: [Int?] = Array(repeating: nil, count: lead) + (1...count).map { Optional($0) }
         let weeks = stride(from: 0, to: days.count, by: 7).map { Array(days[$0..<min($0 + 7, days.count)]) }
@@ -143,7 +150,7 @@ private struct MiniMonth: View {
 
         Button { onPick(start) } label: {
             VStack(alignment: .leading, spacing: 7 * u) {
-                HStack(spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text(verbatim: "\(month)").font(LTFont.soraFixed(22 * u, .semibold))
                     Text("月").font(LTFont.hanFixed(22 * u, .bold))
                 }

@@ -1,8 +1,10 @@
 import SwiftUI
 import UIKit
+import LiveTransCore
 
-/// 单向播报的语言转盘：外圈 27 种语言，内圈 A–Z 字母环，两者一起转。
-/// 点两侧的语言代码打开转盘；再点正在编辑的一侧、或点问候语区域，就收起。
+/// 语言转盘：外圈 27 种语言，内圈 A–Z 字母环，两者一起转。单向翻译和面对面的底部面板共用，画面在 `PanelFace`，
+/// 按键在 `FaceToFaceBar`，这里管选语言的规则和拖动。
+/// 点两侧的语言代码打开转盘；再点正在编辑的一侧就收起。
 struct LanguageDial: View {
     @Binding var source: DialLanguage
     @Binding var target: DialLanguage
@@ -10,184 +12,160 @@ struct LanguageDial: View {
     var languagesEnabled: Bool
     /// 后端开通的语言代码。没开通的照样显示，但画成灰色，点不了，拖动和点字母都跳过。
     var enabledLanguages: Set<String>
-    /// 会话进行中（含已暂停）。
-    var isRecording: Bool
-    /// 已暂停：键上回到橙色圆点（Figma 21:6237，和待机一样），点一下继续。
-    var isPaused: Bool
-    /// 正在录音（胶囊「录音中」）时，键外光环按 `Breathing` 呼吸；已暂停、待机、只翻译不录音都没有光环。
-    var isBreathing: Bool
-    /// 只给截图入口用：呼吸冻结在第几秒。
-    var breathFrozenAt: Double?
-    var onRecord: () -> Void
-    var onArchive: () -> Void
-    /// 点面对面键：主界面换成面对面底栏（466:32400）。
-    var onFaceToFace: () -> Void
+    /// 0 是一条底栏，1 是完整转盘。
+    var panel: CGFloat
+    /// 面板的语言环长出来多少，见 `PanelFace.ring`。
+    var ring: CGFloat
+    /// 面板的底是圆的（展开着，或者刚打开的弧形）。
+    var isRound: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var position: CGFloat
-    @State private var drag: CGFloat = 0
-    @State private var swapProgress: CGFloat = 0
+    /// 停在哪、手指多拖了多少，见 `DialSpin`。
+    let spin: DialSpin
+    private var position: CGFloat {
+        get { spin.position }
+        nonmutating set { spin.position = newValue }
+    }
+    private var drag: CGFloat {
+        get { spin.drag }
+        nonmutating set { spin.drag = newValue }
+    }
     @State private var iconAngle: Double = 0
-    @State private var selectionTicks = 0
-    @State private var swapTicks = 0
-    @State private var modeTicks = 0
 
     init(source: Binding<DialLanguage>,
          target: Binding<DialLanguage>,
          editing: Binding<DialSide?>,
+         spin: DialSpin,
          languagesEnabled: Bool,
          enabledLanguages: Set<String>,
-         isRecording: Bool,
-         isPaused: Bool = false,
-         isBreathing: Bool = false,
-         breathFrozenAt: Double? = nil,
-         onRecord: @escaping () -> Void,
-         onArchive: @escaping () -> Void,
-         onFaceToFace: @escaping () -> Void = {}) {
+         panel: CGFloat,
+         ring: CGFloat = 1,
+         isRound: Bool = true) {
         _source = source
         _target = target
         _editing = editing
         self.languagesEnabled = languagesEnabled
         self.enabledLanguages = enabledLanguages
-        self.isRecording = isRecording
-        self.isPaused = isPaused
-        self.isBreathing = isBreathing
-        self.breathFrozenAt = breathFrozenAt
-        self.onRecord = onRecord
-        self.onArchive = onArchive
-        self.onFaceToFace = onFaceToFace
-        let initial = editing.wrappedValue == .source ? source.wrappedValue : target.wrappedValue
-        _position = State(initialValue: CGFloat(DialLanguage.index(of: initial)))
+        self.panel = panel
+        self.ring = ring
+        self.isRound = isRound
+        self.spin = spin
     }
 
-    private var displayIndex: CGFloat { position + drag }
+    private var displayIndex: CGFloat { spin.index }
+    /// 字母环走到哪，见 `LetterRows`。
+    private var shownLetter: CGFloat {
+        letterDrag.map { $0 + 26 * CGFloat(letterTurn) } ?? DialLanguage.letterPosition(at: displayIndex)
+    }
     private var activeLanguage: DialLanguage {
         switch editing {
         case .source: source
-        case .target, nil: target
+        case .target, .neither, nil: target
         }
     }
 
     var body: some View {
         GeometryReader { proxy in
             let layout = DialLayout(width: proxy.size.width, open: editing != nil)
-            dial(layout)
+            panelFace(layout)
+                .background {
+                    ZStack {
+                        Springing(value: displayIndex) { note($0, at: \.drawn) }
+                        Springing(value: shownLetter) { note($0, at: \.drawnLetter) }
+                    }
+                }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
                 .clipped()
-                .contentShape(DialBandShape())
+                // 只有弧形、没有语言环时，圆收到底的边上。
+                .contentShape(DialBandShape(radius: editing == nil ? 240 : 296))
                 .simultaneousGesture(dragGesture(layout))
+                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    if value.translation == .zero { touch.began() }
+                })
         }
-        .sensoryFeedback(.selection, trigger: selectionTicks)
-        .sensoryFeedback(.impact(weight: .light), trigger: swapTicks)
-        .sensoryFeedback(.impact(weight: .light), trigger: modeTicks)
-        .onChange(of: anchoredIndex) { _, newIndex in
-            guard drag == 0, abs(position - CGFloat(newIndex)) > 0.01 else { return }
-            withAnimation(LT.Motion.letter(reduceMotion)) { position = CGFloat(newIndex) }
+        .background {
+            TouchWatch(onDown: { _ in fingerDown() }, onMove: { _ in }, onUp: { fingerLeft() })
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        #if DEBUG
+        .overlay(alignment: .topLeading) { DialCountView() }
+        #endif
+        .onChange(of: isDragging) { _, dragging in
+            DialLog.add(dragging ? "拖" : "停")
+            if !dragging, !DialLog.losesEnd { endRingDrag() }
+        }
+        .onChange(of: anchoredIndex) { _, _ in
+            // 点语言、松手时 `position` 已经在路上了；走到这里的是展开、收起、换一边。
+            rest()
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("语言转盘")
         .accessibilityValue("\(source.displayName) 译成 \(target.displayName)")
-        .accessibilityAdjustableAction { direction in
-            guard languagesEnabled else { return }
-            switch direction {
-            case .increment: nudge(by: 1)
-            case .decrement: nudge(by: -1)
-            default: break
-            }
-        }
     }
 
     private var anchoredIndex: Int { DialLanguage.index(of: activeLanguage) }
 
+    /// 语言环首尾相接：同一种语言取离现在最近的那个位置，从中文到阿拉伯语只转一格，不倒着绕一圈。
+    private func nearest(_ index: Int) -> CGFloat {
+        let count = CGFloat(DialLanguage.dialOrder.count)
+        var delta = (CGFloat(index) - position).truncatingRemainder(dividingBy: count)
+        if delta > count / 2 { delta -= count }
+        if delta < -count / 2 { delta += count }
+        return position + delta
+    }
+
+    /// 记下这一帧画到哪，不触发重画。
+    private func note(_ value: CGFloat, at place: ReferenceWritableKeyPath<DialSpin, CGFloat>) -> some View {
+        spin[keyPath: place] = value
+        return Color.clear.frame(width: 0, height: 0)
+    }
+
+    /// 拖动没算数时，转回正选着的那一种。
+    private func rest() {
+        guard drag == 0, abs(position - nearest(anchoredIndex)) > 0.01 else { return }
+        withAnimation(LT.Motion.turn(reduceMotion)) { position = nearest(anchoredIndex) }
+    }
+
     // MARK: - 画面
 
-    private func dial(_ layout: DialLayout) -> some View {
-        let board = layout.s(DialLayout.pageHeight)
-        let boardSize = CGSize(width: layout.width, height: board)
-        return ZStack(alignment: .topLeading) {
-            Canvas { context, _ in
-                paintChrome(context, layout)
-                if layout.open { paintTicks(context, layout) }
-                if layout.open { paintPointer(context, layout) }
-            }
-            .frame(width: layout.width, height: board)
-            .allowsHitTesting(false)
-            if editing != nil {
-                languageNames(layout)
-                selectedName(layout)
-            }
-            letterRing(layout)
-            // 按左右两侧区分视图：交换时胶囊留在原位，只换里面的语言（Ralph 2026-12-16）。
-            // 以前按语言区分，SwiftUI 会把 CHN 从左边整个移到右边，看起来像两个按钮对调了位置。
-            ForEach([DialSide.source, .target], id: \.self) { side in
-                codeChip(layout, language: side == .source ? source : target, side: side)
-            }
-            swapButton(layout)
-            modeButton(layout, left: true)
-            modeButton(layout, left: false)
-            cornerButton(layout, center: DialLayout.record, isRecord: true)
-            cornerButton(layout, center: DialLayout.archive, isRecord: false)
-        }
-        .frame(width: boardSize.width, height: boardSize.height, alignment: .topLeading)
-    }
+    private var openMotion: Animation { LT.Motion.panel(reduceMotion) }
 
-    /// 把控件中心放到画板坐标上。命中区域只有控件本身，不用 `.position()`（那会铺满父层）。
-    private func spot<V: View>(_ point: CGPoint, _ layout: DialLayout, @ViewBuilder _ content: @escaping () -> V) -> some View {
-        DialSpot(center: point,
-                 board: CGSize(width: layout.width, height: layout.s(DialLayout.pageHeight)),
-                 content: content)
-    }
-
-    /// 圆盘、缺口、按键槽都在固定 393 画板里画，大圆超出屏幕的部分由外层裁掉。
-    private func paintChrome(_ context: GraphicsContext, _ layout: DialLayout) {
-        let dial = Path(ellipseIn: CGRect(
-            x: layout.s(DialLayout.dialCenter.x - DialLayout.dialRadiusX),
-            y: layout.s(DialLayout.dialCenter.y - DialLayout.dialRadiusY),
-            width: layout.s(DialLayout.dialRadiusX * 2),
-            height: layout.s(DialLayout.dialRadiusY * 2)))
-        context.fill(dial, with: .color(LT.Color.sheet))
-
-        for center in [DialLayout.leftNotch, DialLayout.rightNotch] {
-            let d = layout.s(DialLayout.notchRadius * 2)
-            let notch = Path(ellipseIn: CGRect(x: layout.s(center.x) - d / 2,
-                                               y: layout.s(center.y) - d / 2,
-                                               width: d, height: d))
-            context.fill(notch, with: .color(LT.Color.well))
-        }
-
-        // 按键槽用导出的贝塞尔，盒子在 (74.55, 652.84)。圆头线宽 76.088。
-        let slot = SVGPath.parse("M38.0451 68.599C61.7413 48.856 91.6084 38.0442 122.451 38.0442C153.295 38.0442 183.162 48.856 206.858 68.599")
-        let placed = slot.applying(CGAffineTransform(scaleX: layout.unit, y: layout.unit).translatedBy(x: 74.55, y: 652.84))
-        context.stroke(placed,
-                       with: .color(LT.Color.well),
-                       style: StrokeStyle(lineWidth: layout.s(DialLayout.slotWidth), lineCap: .round, lineJoin: .round))
-    }
-
-    /// 348 根等长刻度，间距 1.0345°，没有长短交替。
-    private func paintTicks(_ context: GraphicsContext, _ layout: DialLayout) {
-        let count = 348
-        let shift = nameRotation
-        for index in 0..<count {
-            var angle = CGFloat(index) * DialLayout.tickPitch - shift
-            while angle > 180 { angle -= 360 }
-            while angle < -180 { angle += 360 }
-            var path = Path()
-            path.move(to: layout.polar(DialLayout.tickCenter, DialLayout.tickInner, angle))
-            path.addLine(to: layout.polar(DialLayout.tickCenter, DialLayout.tickOuter, angle))
-            context.stroke(path,
-                           with: .color(LT.Color.disabled),
-                           style: StrokeStyle(lineWidth: layout.s(DialLayout.tickWidth), lineCap: .butt))
-        }
+    private func panelFace(_ layout: DialLayout) -> some View {
+        PanelFace(progress: panel,
+                  position: displayIndex,
+                  letter: shownLetter,
+                  letterRow: letterDrag == nil ? nil : letterTurn,
+                  iconAngle: iconAngle,
+                  ring: ring,
+                  unit: layout.unit,
+                  source: source,
+                  target: target,
+                  editing: editing,
+                  isRound: isRound,
+                  languagesEnabled: languagesEnabled,
+                  enabledLanguages: enabledLanguages,
+                  onSelect: {
+                      guard touch.takesTap() else { return }
+                      select($0)
+                  },
+                  onNudge: { if languagesEnabled { nudge(by: $0) } },
+                  onLetter: {
+                      guard touch.takesTap() else { return }
+                      jump(toLetterIndex: $0)
+                  },
+                  onSide: { tap($0) },
+                  onSwap: { swap() })
     }
 
     /// 选中语言在名字带子上的转角。刻度、语言名、外圈拖动都按它走。
     private var nameRotation: CGFloat { NameTrack.degrees(at: displayIndex) }
 
     /// 外圈语言名的字号（393 画板）。
-    fileprivate static let nameSize: CGFloat = 12.55
+    static let nameSize: CGFloat = 12.55
 
     /// 按 393 画板量的语言名排布（单位是画板 pt）。字距、字号不改。
-    fileprivate static func nameArc(_ language: DialLanguage, size: CGFloat = nameSize) -> ArcLabel {
+    static func nameArc(_ language: DialLanguage, size: CGFloat = nameSize) -> ArcLabel {
         ArcLabel.make(language.displayName, fontName: LTFont.HanWeight.bold.name, size: size,
                       widthScale: labelScale(language).width)
     }
@@ -195,11 +173,14 @@ struct LanguageDial: View {
     /// 外圈语言名排成一条带子：每个名字用自然宽度（字距、字号都不改），相邻两个名字字与字之间的空隙都一样大。
     /// 选中的语言转到 0°，其余名字和刻度按弧长差摆。选哪种语言、哪种界面语言都是这一条规则，
     /// 名字长了只是占更长的弧，不会压到旁边。整圈首尾相接（语言环是环，字母环才不接）。
-    fileprivate enum NameTrack {
+    enum NameTrack {
         /// 相邻名字字与字之间的空隙（393 画板 pt）。设计稿中文界面、英语选中时五处量出来 22.9–24.4，取平均；
         /// 用这一个数排，和设计稿各处差不到 0.8pt。选中名在胶囊里，胶囊左右各 8.19 的留白算在这个空隙里。
         static let gap: CGFloat = 23.6
-        static let widths: [CGFloat] = DialLanguage.dialOrder.map { LanguageDial.nameArc($0).length }
+        /// 按 393 画板量好的名字，只量一次；面板变形时每帧都要用。
+        static let labels: [ArcLabel] = DialLanguage.dialOrder.map { LanguageDial.nameArc($0) }
+        static func label(_ language: DialLanguage) -> ArcLabel { labels[DialLanguage.index(of: language)] }
+        static let widths: [CGFloat] = labels.map(\.length)
         /// 每个名字中点在带子上的弧长位置（第 0 个是 0）。
         static let stops: [CGFloat] = {
             var result: [CGFloat] = [0]
@@ -236,7 +217,7 @@ struct LanguageDial: View {
     }
 
     /// 设计稿只露出选中名左边三个、右边两个。超出这段角度就淡出，拖动时名字从两头慢慢出现、消失。
-    private static func nameVisibility(_ angle: CGFloat) -> Double {
+    static func nameVisibility(_ angle: CGFloat) -> Double {
         let left: CGFloat = -44
         let right: CGFloat = 28
         let fade: CGFloat = 6
@@ -244,286 +225,6 @@ struct LanguageDial: View {
         if angle > right { return Double(max(0, 1 - (angle - right) / fade)) }
         return 1
     }
-
-    private func languageNames(_ layout: DialLayout) -> some View {
-        let selected = Int(displayIndex.rounded())
-        let here = nameRotation
-        return ZStack(alignment: .topLeading) {
-            Color.clear
-                .frame(width: layout.width, height: layout.s(DialLayout.pageHeight))
-                .allowsHitTesting(false)
-            // 选中的那个在胶囊里，不在弧上再画一遍。
-            ForEach(Array((selected - 6)...(selected + 6)), id: \.self) { index in
-                let angle = NameTrack.degrees(at: CGFloat(index)) - here
-                let visibility = Self.nameVisibility(angle)
-                if index != selected, visibility > 0 {
-                    arcName(layout, language: DialLanguage.at(index), angle: angle, visibility: visibility)
-                }
-            }
-        }
-        .frame(width: layout.width, height: layout.s(DialLayout.pageHeight), alignment: .topLeading)
-    }
-
-    /// 一个语言名：逐字沿弧摆（设计稿的 textPath），整行中点在 `angle`。
-    /// 字本身不接点击；另放一块沿切线的透明条接点按和读屏。
-    @ViewBuilder
-    private func arcName(_ layout: DialLayout, language: DialLanguage, angle: CGFloat, visibility: Double) -> some View {
-        let usable = language.isEnabled(in: enabledLanguages)
-        let size = layout.s(Self.nameSize)
-        let arc = Self.nameArc(language, size: size)
-        let radius = DialLayout.nameRadius
-        let screenRadius = layout.s(radius)
-        let shown = visibility > 0.5
-        ForEach(Array(arc.glyphs.enumerated()), id: \.offset) { item in
-            let glyphAngle = angle + item.element.offset / screenRadius * 180 / .pi
-            Text(item.element.text)
-                .font(LTFont.hanFixed(size, .bold))
-                // 没开通：只换成 text/disabled（#4A4946），字号、位置不变。
-                .foregroundStyle(usable ? LT.Color.secondary : LT.Color.disabled)
-                .fixedSize()
-                // 黑体在这个字号上会偏大一档，收到 0.975 后墨迹框落进画板 0.5pt。
-                .scaleEffect(Self.labelScale(language))
-                .rotationEffect(.degrees(glyphAngle))
-                .position(layout.polar(DialLayout.nameCenter, radius, glyphAngle))
-                .opacity(visibility)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
-        if shown {
-            spot(layout.polar(DialLayout.nameCenter, radius, angle), layout) {
-                Color.clear
-                    .frame(width: arc.length, height: layout.s(22))
-                    .contentShape(Rectangle())
-                    .rotationEffect(.degrees(angle))
-                    .onTapGesture { select(language) }
-                    .accessibilityElement()
-                    .accessibilityLabel(language.displayName)
-                    .accessibilityValue(usable ? "" : "未开通")
-                    .accessibilityAddTraits(.isButton)
-            }
-        }
-    }
-
-    private func selectedName(_ layout: DialLayout) -> some View {
-        let language = DialLanguage.at(Int(displayIndex.rounded()))
-        // 高度和左右留白沿用英语胶囊；宽度跟着全文走，不截断。中心仍在指针正上方。
-        return spot(layout.p(DialLayout.namePill.x, DialLayout.namePill.y), layout) {
-            Text(language.displayName)
-                .font(LTFont.hanFixed(layout.s(12.3), .bold))
-                .foregroundStyle(LT.Color.onLight)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, layout.s(8.19))
-                .frame(height: layout.s(22.97))
-                .background(Capsule().fill(LT.Color.icon))
-                .contentShape(Capsule())
-                .accessibilityIdentifier("dial.selectedLanguage")
-                .accessibilityLabel(language.displayName)
-                .accessibilityAddTraits(.isSelected)
-                .onTapGesture {
-                    guard languagesEnabled else { return }
-                    withAnimation(LT.Motion.expand(reduceMotion)) { editing = nil }
-                }
-        }
-    }
-
-    /// 细杆在上，三角尖朝上、底边在 y 608.9。
-    private func paintPointer(_ context: GraphicsContext, _ layout: DialLayout) {
-        // 532 组件本地坐标。显式换算，避免矩阵乘法把平移和缩放的顺序弄反。
-        func place(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            layout.p((x + 258) * 0.738722, (y + 752) * 0.738722 - 4.626)
-        }
-        var path = Path()
-        path.move(to: place(7, 34))
-        path.addLine(to: place(9, 34))
-        path.addLine(to: place(9, 68))
-        path.addLine(to: place(16, 78.5))
-        path.addLine(to: place(0, 78.5))
-        path.addLine(to: place(7, 68))
-        path.closeSubpath()
-        context.fill(path, with: .color(LT.Color.accent))
-    }
-
-    private func letterRing(_ layout: DialLayout) -> some View {
-        // 拖字母环时字母环自己转（`letterDrag`），外圈等松手再跟过去；平时跟着当前语言的首字母。
-        let letterPos = letterDrag ?? DialLanguage.letterPosition(at: displayIndex)
-        // 不绕回：Y 旁边是 Z，不再把 A、B 接到 Z 后面。
-        let selected = min(25, max(0, Int(letterPos.rounded())))
-        let box = layout.s(29.549)
-        let boardH = layout.s(DialLayout.pageHeight)
-        return ZStack(alignment: .topLeading) {
-            Color.clear
-                .frame(width: layout.width, height: boardH)
-                .allowsHitTesting(false)
-            ForEach(0..<26, id: \.self) { index in
-                let delta = CGFloat(index) - letterPos
-                let angle = delta * DialLayout.letterStep
-                // 最外一档放到 ±4，V 旁边才能点到 Z。不把 Z 再绕回 A。
-                if abs(delta) > 0.45, abs(delta) <= 4.15 {
-                    let point = layout.polar(DialLayout.letterCenter, DialLayout.letterRadius, angle)
-                    let glyph = letterString(index)
-                    Button {
-                        jump(toLetterIndex: index)
-                    } label: {
-                        Text(glyph)
-                            .font(LTFont.soraFixed(layout.s(layout.open ? 10.34 : 11), .bold))
-                            .foregroundStyle(LT.Color.placeholder)
-                            .opacity(letterOpacity(abs(delta)))
-                            .frame(width: box, height: box)
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: box, height: box)
-                    .contentShape(Rectangle())
-                    .fixedSize()
-                    .rotationEffect(.degrees(angle))
-                    .offset(x: point.x - box / 2, y: point.y - box / 2)
-                    .accessibilityIdentifier("dial.letter.\(glyph)")
-                    .accessibilityLabel(glyph)
-                }
-            }
-            let chip = layout.s(DialLayout.letterChipSize)
-            let chipPoint = layout.p(DialLayout.letterChip.x, DialLayout.letterChip.y)
-            Text(letterString(selected))
-                .font(LTFont.soraFixed(layout.s(layout.open ? 10.34 : 11), .bold))
-                .foregroundStyle(LT.Color.onLight)
-                .frame(width: chip, height: chip)
-                .background(Circle().fill(LT.Color.icon))
-                .offset(x: chipPoint.x - chip / 2, y: chipPoint.y - chip / 2)
-                .accessibilityIdentifier("dial.selectedLetter")
-                .accessibilityLabel(letterString(selected))
-                .accessibilityAddTraits(.isSelected)
-        }
-        .frame(width: layout.width, height: boardH, alignment: .topLeading)
-    }
-
-    private func letterOpacity(_ distance: CGFloat) -> Double {
-        if distance < 0.5 { return 1 }
-        if distance < 1.5 { return 0.75 }
-        if distance < 2.5 { return 0.45 }
-        if distance < 4.5 { return 0.15 }
-        return 0
-    }
-
-    private func codeChip(_ layout: DialLayout, language: DialLanguage, side: DialSide) -> some View {
-        let selected = editing == side
-        let place = codePlace(side)
-        let fontSize: CGFloat = selected ? 11.82 : 12.558
-        return spot(layout.p(place.point.x, place.point.y), layout) {
-            Text(language.code)
-                .font(LTFont.soraFixed(layout.s(fontSize), .semibold))
-                .tracking(layout.s(0.1477))
-                .foregroundStyle(selected ? LT.Color.onLight : LT.Color.archiveSecondary)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, layout.s(selected ? 10.84 : 0))
-                .frame(height: layout.s(selected ? 23.64 : 20))
-                // 未选中的 CHN / USA 墨迹比画板大约 0.67pt，绕中心收到 0.975。
-                .scaleEffect(selected ? 1 : 0.975)
-                .background {
-                    if selected {
-                        ZStack {
-                            Capsule().fill(LT.Color.primaryButton)
-                            Capsule().strokeBorder(LT.Color.accent, lineWidth: layout.s(1.48))
-                        }
-                    }
-                }
-                .rotationEffect(.degrees(place.rotation))
-                .contentShape(Capsule())
-                .onTapGesture { tap(side) }
-                .accessibilityIdentifier(side == .source ? "dial.sourceCode" : "dial.targetCode")
-                .accessibilityLabel(language.code)
-                .accessibilityAddTraits(selected ? .isSelected : AccessibilityTraits())
-        }
-    }
-
-    /// 静止时 CHN −50°、USA +50°。对调时两边对换，截图时 swapProgress 为 0。
-    private func codePlace(_ side: DialSide) -> (point: CGPoint, rotation: CGFloat) {
-        // 源语言选中时留在左边（以前误用 usaPill，点 CHN 会飞到右边和 USA 叠在一起）。
-        let sourcePoint = editing == .source ? DialLayout.chnPill : DialLayout.chn
-        let targetPoint = editing == .target ? DialLayout.usaPill : DialLayout.usa
-        let t = swapProgress
-        if side == .source {
-            return (mix(sourcePoint, targetPoint, t), -DialLayout.codeRotation + DialLayout.codeRotation * 2 * t)
-        }
-        return (mix(targetPoint, sourcePoint, t), DialLayout.codeRotation - DialLayout.codeRotation * 2 * t)
-    }
-
-    private func mix(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
-        CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-    }
-
-    private func swapButton(_ layout: DialLayout) -> some View {
-        spot(layout.p(DialLayout.swap.x, DialLayout.swap.y), layout) {
-            Button(action: swap) {
-                FigmaIcon.swap()
-                    .frame(width: layout.s(DialLayout.swapSize), height: layout.s(DialLayout.swapSize))
-                    .rotationEffect(.degrees(iconAngle))
-                    .frame(width: layout.s(41.368), height: layout.s(41.368))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(LTPressStyle())
-            .disabled(!languagesEnabled)
-            .accessibilityIdentifier("dial.swap")
-            .accessibilityLabel("交换源语言和目标语言")
-        }
-    }
-
-    private func modeButton(_ layout: DialLayout, left: Bool) -> some View {
-        // 转盘只在单向模式出现，选中的永远是左键。点右键换到面对面底栏。
-        let selected = left
-        // 导出的 viewBox 已是 393pt 尺寸（63.43 / 59.10），再乘屏幕宽 / 393。
-        let side = left ? 63.4323 : 59.0977
-        let center = CGPoint(x: left ? DialLayout.broadcast.x : DialLayout.faceToFace.x,
-                             y: DialLayout.broadcast.y)
-        return spot(layout.p(center.x, center.y), layout) {
-            Button {
-                guard !left else { return }
-                modeTicks += 1
-                onFaceToFace()
-            } label: {
-                Group {
-                    if left {
-                        FigmaIcon.BroadcastButton(showsRing: selected)
-                    } else {
-                        FigmaIcon.FaceToFaceButton(showsRing: selected)
-                    }
-                }
-                .frame(width: layout.s(side), height: layout.s(side))
-                .contentShape(Circle())
-            }
-            .buttonStyle(LTPressStyle())
-            .accessibilityIdentifier(left ? "dial.mode.broadcast" : "dial.mode.facetoface")
-            .accessibilityLabel(left ? "单向播报" : "面对面")
-            .accessibilityAddTraits(selected ? .isSelected : AccessibilityTraits())
-            .accessibilityHint(left ? "当前模式" : "切换到面对面")
-        }
-    }
-
-    private func cornerButton(_ layout: DialLayout, center: CGPoint, isRecord: Bool) -> some View {
-        spot(layout.p(center.x, center.y), layout) {
-        Button(action: isRecord ? onRecord : onArchive) {
-            ZStack {
-                if isRecord {
-                    RecordKeyFace(showsStop: isRecording && !isPaused,
-                                  showsHalo: isBreathing,
-                                  frozenAt: breathFrozenAt,
-                                  unit: layout.s(1))
-                } else {
-                    Circle().fill(LT.Color.pressed)
-                    FigmaIcon.folder()
-                        .frame(width: layout.s(19.207), height: layout.s(19.207))
-                }
-            }
-            .frame(width: layout.s(DialLayout.keyDiameter), height: layout.s(DialLayout.keyDiameter))
-            .contentShape(Circle())
-        }
-        .buttonStyle(LTPressStyle())
-        .accessibilityIdentifier(isRecord ? "dial.record" : "dial.archive")
-        // 单向播报会话中，这个键是暂停 / 继续；结束走状态胶囊里的「结束并保存」。
-        .accessibilityLabel(isRecord ? (isRecording ? (isPaused ? "继续翻译" : "暂停翻译") : "开始翻译") : "存档")
-        }
-    }
-
 
     // MARK: - 手势
 
@@ -537,6 +238,8 @@ struct LanguageDial: View {
 
     private struct RingDrag {
         var ring: Ring
+        /// 改的是哪一方。拖到一半面板被另一个人收起来，就不能再算数。
+        var side: DialSide
         /// 上一帧手指的角度（0° 在正上方，顺时针为正）。
         var last: CGFloat
         /// 顺时针为正的累计转角。
@@ -545,13 +248,25 @@ struct LanguageDial: View {
         var moved: CGFloat = 0
         var startRotation: CGFloat
         var startLetter: CGFloat
+        /// 起手时停在外圈哪里、是第几种，和这一次字母对语言的换算。
+        var startPosition: CGFloat
+        var startIndex: Int
+        var gear: LetterGear
+        /// 转到一半按上来的：外圈比字母对着的位置多走了多少，拖过一个字母就补平。
+        var lead: CGFloat
     }
 
+    /// 手指在转盘上。来电、切后台会取消手势，那时没有 `onEnded`，靠它复位来收尾。
+    @GestureState private var isDragging = false
     @State private var ringDrag: RingDrag?
+    /// 环跟着手指走，按在哪个字母、哪个名字上拖，松手时手指底下还是它，按键会当成点了它。
+    @State private var touch = DialTouch()
     /// 按下的位置不在任何一个环上：这次手势整个不理。
     @State private var dragRejected = false
     /// 拖字母环时字母环的位置（0 = A，25 = Z，可以略超出两头）。
     @State private var letterDrag: CGFloat?
+    /// 拖的是第几排字母。拖过头也不换排。
+    @State private var letterTurn = 0
     @State private var lastLetterMarker = Int.min
     /// 新的一次拖动开始后，上一次松手动画的收尾不再动 `letterDrag`。
     @State private var ringGeneration = 0
@@ -565,38 +280,99 @@ struct LanguageDial: View {
 
     private func dragGesture(_ layout: DialLayout) -> some Gesture {
         DragGesture(minimumDistance: 3)
+            .updating($isDragging) { _, dragging, _ in dragging = true }
             .onChanged { value in
-                guard languagesEnabled, !dragRejected else { return }
-                if ringDrag == nil {
-                    guard let hit = ringUnder(value.startLocation, layout) else {
-                        dragRejected = true
-                        return
-                    }
-                    beginRingDrag(hit, at: value.startLocation, layout)
-                }
-                trackRingDrag(to: value.location, layout)
+                DialLog.add(ringDrag == nil ? "起" : "动")
+                follow(value, layout)
             }
-            .onEnded { _ in
-                dragRejected = false
-                guard let state = ringDrag else { return }
-                ringDrag = nil
-                guard languagesEnabled else {
-                    drag = 0
-                    letterDrag = nil
-                    return
-                }
-                let isTap = state.moved < Self.tapThreshold
-                switch state.ring {
-                case .language:
-                    if isTap { drag = 0 } else { settleLanguageDrag() }
-                case .letter:
-                    if !isTap, let value = letterDrag {
-                        settleLetterDrag(at: min(25, max(0, Int(value.rounded()))))
-                    } else {
-                        letterDrag = nil
-                    }
-                }
+            .onEnded { value in
+                DialLog.add("完[\(Int(value.location.x)),\(Int(value.location.y))]")
+                guard !DialLog.losesEnd else { return }
+                // 划得快、手机又忙的时候，最后一段移动只在松手里才有。
+                if touch.orphan == value.startLocation { touch.orphan = nil; return }
+                follow(value, layout)
+                endRingDrag()
             }
+    }
+
+    private func follow(_ value: DragGesture.Value, _ layout: DialLayout) {
+        guard languagesEnabled, !dragRejected, !touch.isSettled, touch.orphan != value.startLocation else { return }
+        touch.orphan = nil
+        if ringDrag == nil {
+            guard let hit = ringUnder(value.startLocation, layout) else {
+                dragRejected = true
+                return
+            }
+            touch.start = value.startLocation
+            beginRingDrag(hit, at: value.startLocation, layout)
+        }
+        trackRingDrag(to: value.location, layout)
+    }
+
+    private func rescue() {
+        if !DialLog.losesEnd, ringDrag != nil { touch.orphan = touch.start }
+        endRingDrag()
+    }
+
+    /// 上一次还没归位就又按下来：先把上一次收尾，不从旧的角度接着算。
+    private func fingerDown() {
+        DialLog.add("按")
+        touch.downs += 1
+        if touch.isAway, ringDrag != nil || dragRejected { rescue() }
+        touch.isAway = false
+        touch.isSettled = false
+    }
+
+    /// 手指已经离开，手势却没说松手（或者先说完、又补来一段拖动）：转盘会一直停在半路。等它一会儿，还没归位就自己收尾。
+    private func fingerLeft() {
+        DialLog.add("离")
+        touch.isAway = true
+        let downs = touch.downs
+        Task { @MainActor in
+            for wait in [0.15, 0.45] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard touch.downs == downs else { return }
+                guard ringDrag != nil || dragRejected else { continue }
+                DialLog.add("补")
+                rescue()
+            }
+        }
+    }
+
+    /// 松手或手势被打断：停在最近的语言、字母上。没有在拖时什么都不做。
+    private func endRingDrag() {
+        dragRejected = false
+        touch.ended()
+        guard let state = ringDrag else { return }
+        ringDrag = nil
+        touch.isSettled = true
+        #if DEBUG
+        DialCount.shared.ends += 1
+        #endif
+        guard languagesEnabled, editing == state.side else {
+            drag = 0
+            letterDrag = nil
+            rest()
+            return
+        }
+        let isTap = state.moved < Self.tapThreshold
+        switch state.ring {
+        case .language:
+            if isTap {
+                drag = 0
+                rest()
+            } else {
+                settleLanguageDrag()
+            }
+        case .letter:
+            if !isTap, let value = letterDrag {
+                settleLetterDrag(at: min(25, max(0, Int(value.rounded()))))
+            } else {
+                letterDrag = nil
+                drag = 0
+                rest()
+            }
+        }
     }
 
     /// 屏幕点 → 相对转盘圆心的半径（画板单位）和角度（0° 在正上方，顺时针为正，和 `DialLayout.polar` 一样）。
@@ -615,15 +391,38 @@ struct LanguageDial: View {
 
     private func beginRingDrag(_ ring: Ring, at point: CGPoint, _ layout: DialLayout) {
         ringGeneration += 1
-        let start = CGFloat(activeLanguage.letterIndex)
-        ringDrag = RingDrag(ring: ring,
+        let order = DialLanguage.dialOrder
+        var start = CGFloat(activeLanguage.letterIndex)
+        var index = DialLanguage.index(of: activeLanguage)
+        // 还在转的时候按上来：停在眼前转到的地方，从那里接着拖。
+        let drawn = spin.drawn, isSpinning = abs(drawn - displayIndex) > 0.01 || letterDrag != nil
+        if isSpinning {
+            index = ((Int(drawn.rounded()) % order.count) + order.count) % order.count
+            let turn = letterDrag == nil ? LetterRows.row(at: Double(spin.drawnLetter)) : letterTurn
+            start = CGFloat(LetterRows.place(of: Double(spin.drawnLetter), in: turn))
+            letterTurn = turn
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                position = drawn
+                drag = 0
+                letterDrag = ring == .letter ? start : nil
+            }
+        }
+        if !isSpinning { letterTurn = LetterRows.row(at: Double(DialLanguage.letterPosition(at: position))) }
+        let gear = LetterGear(letters: order.map(\.letterIndex), enabled: order.map { $0.isEnabled(in: enabledLanguages) }, current: index)
+        ringDrag = RingDrag(ring: ring, side: editing ?? .target,
                             last: dialPolar(point, layout).angle,
                             startRotation: nameRotation,
-                            startLetter: start)
+                            startLetter: start,
+                            startPosition: nearest(index),
+                            startIndex: index,
+                            gear: gear,
+                            lead: isSpinning ? drawn - nearest(index) - CGFloat(gear.index(at: Double(start))) + CGFloat(index) : 0)
         lastMarker = Int(displayIndex.rounded())
-        lastLetterMarker = activeLanguage.letterIndex
+        lastLetterMarker = Int(start.rounded())
         if ring == .letter, editing == nil {
-            withAnimation(LT.Motion.expand(reduceMotion)) { editing = .target }
+            withAnimation(openMotion) { editing = .target }
         }
     }
 
@@ -636,6 +435,12 @@ struct LanguageDial: View {
         state.moved += abs(step)
         ringDrag = state
         guard state.moved >= Self.tapThreshold else { return }
+        touch.moved()
+        if editing == .neither {
+            aim()
+            state.side = .target
+            ringDrag = state
+        }
         switch state.ring {
         case .language:
             // 手指顺时针转多少度，语言名就顺时针转多少度，也就是选中转角减少这么多。
@@ -650,10 +455,13 @@ struct LanguageDial: View {
             let fraction = w - whole
             w = whole + fraction * abs(fraction) * 2
             letterDrag = w
+            // 外圈同时跟着转，松手前就看得到会落在哪种语言（2026-12-25 Ralph 定）。
+            let lead = state.lead * max(0, 1 - abs(state.acc) / DialLayout.letterStep)
+            drag = state.startPosition + CGFloat(state.gear.index(at: Double(w))) - CGFloat(state.startIndex) + lead - position
             let marker = min(25, max(0, Int(w.rounded())))
             if marker != lastLetterMarker {
                 lastLetterMarker = marker
-                selectionTicks += 1
+                Hand.tick(.letter)
             }
         }
     }
@@ -673,19 +481,29 @@ struct LanguageDial: View {
         withAnimation(LT.Motion.letter(reduceMotion)) {
             position = CGFloat(targetIndex)
         }
-        apply(index: targetIndex)
+        // 顺势跳到下一种已开通的语言时补一下；对调有自己的震动。
+        if !apply(index: targetIndex), targetIndex != lastMarker { Hand.tick() }
     }
 
     /// 字母环松手：选这个字母下的第一种语言（空字母规则同点按），字母环和外圈一起转到位，
     /// 转完再把字母环交回给语言（那时两边位置相同，不会跳）。
     private func settleLetterDrag(at index: Int) {
         let letter = Character(UnicodeScalar(UInt8(65 + index)))
-        let landed = DialLanguage.first(startingAt: letter, enabled: enabledLanguages, current: activeLanguage)
+        let first = DialLanguage.first(startingAt: letter, enabled: enabledLanguages, current: activeLanguage)
+        // 拖出去又拖回原来的字母：还是原来那种，不换成这个字母下的第一种。
+        let landed = first.letterIndex == activeLanguage.letterIndex ? activeLanguage : first
         let languageIndex = DialLanguage.index(of: landed)
         let generation = ringGeneration
+        // 外圈已经跟到附近了，从那里接着走到位。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            position += drag
+            drag = 0
+        }
         withAnimation(LT.Motion.letter(reduceMotion)) {
             letterDrag = CGFloat(landed.letterIndex)
-            if landed != activeLanguage { position = CGFloat(languageIndex) }
+            position = nearest(languageIndex)
         } completion: {
             if ringGeneration == generation { letterDrag = nil }
         }
@@ -703,29 +521,40 @@ struct LanguageDial: View {
     private func tickIfNeeded() {
         let marker = Int(displayIndex.rounded())
         if marker != lastMarker {
+            // 换了字母的那一格重一点，手上数得出过了几个字母。
+            let isLetter = DialLanguage.at(marker).letterIndex != DialLanguage.at(lastMarker).letterIndex
             lastMarker = marker
-            selectionTicks += 1
+            Hand.tick(isLetter ? .letter : .dial)
         }
     }
 
+    /// 没点过哪一边就直接转、直接选：改的是右边，这一刻亮起来。
+    private func aim() {
+        guard editing == .neither else { return }
+        withAnimation(openMotion) { editing = .target }
+    }
+
     private func nudge(by step: Int) {
+        aim()
         let start = Int(position.rounded()) + step
         guard let next = DialLanguage.enabledIndex(from: start, direction: step, enabled: enabledLanguages) else { return }
         withAnimation(LT.Motion.letter(reduceMotion)) { position = CGFloat(next) }
-        apply(index: next)
-        selectionTicks += 1
+        if !apply(index: next) { Hand.tick() }
     }
 
     private func select(_ language: DialLanguage) {
         guard languagesEnabled, language.isEnabled(in: enabledLanguages) else { return }
+        aim()
         let index = DialLanguage.index(of: language)
-        withAnimation(LT.Motion.letter(reduceMotion)) { position = CGFloat(index) }
-        apply(index: index)
-        selectionTicks += 1
+        withAnimation(LT.Motion.letter(reduceMotion)) { position = nearest(index) }
+        if !apply(index: index) { Hand.tick() }
     }
 
     private func jump(toLetterIndex index: Int) {
         guard languagesEnabled else { return }
+        // 弧形上点字母：语言环长出来，看得到选中了哪种。
+        if editing == nil { withAnimation(openMotion) { editing = .target } }
+        aim()
         let letter = Character(UnicodeScalar(65 + normalizedLetter(index))!)
         // 空字母落回当前语言所在的字母时保持不动；落到别的字母照常选那个字母下的第一种。
         let landed = DialLanguage.first(startingAt: letter, enabled: enabledLanguages, current: activeLanguage)
@@ -735,7 +564,7 @@ struct LanguageDial: View {
 
     /// −25°、−12° 的字框高出 0.67pt，+12° 的越南语宽出 0.67pt。只收这三处。
     /// 这三处是对着中文设计稿量的，只认中文名；其他界面语言统一收 0.975。
-    fileprivate static func labelScale(_ language: DialLanguage) -> CGSize {
+    static func labelScale(_ language: DialLanguage) -> CGSize {
         switch language.displayName {
         case "印地语": return CGSize(width: 0.975, height: 0.948)
         case "印尼语": return CGSize(width: 0.975, height: 0.937)
@@ -744,30 +573,33 @@ struct LanguageDial: View {
         }
     }
 
-    private func apply(index: Int) {
+    /// 选到对面那种语言时改成对调，返回 true：对调自己会震，调用方不再震一下。
+    @discardableResult
+    private func apply(index: Int) -> Bool {
         let language = DialLanguage.at(index)
         switch editing {
         case .source:
-            guard language != source else { return }
-            if language == target { swap(); return }
+            guard language != source else { return false }
+            if language == target { swap(); return true }
             source = language
-        case .target, nil:
-            guard language != target else { return }
-            if language == source { swap(); return }
+        case .target, .neither, nil:
+            guard language != target else { return false }
+            if language == source { swap(); return true }
             target = language
         }
+        return false
     }
 
     private func tap(_ side: DialSide) {
         guard languagesEnabled else { return }
         if editing == nil {
-            withAnimation(LT.Motion.expand(reduceMotion)) { editing = side }
-            selectionTicks += 1
+            withAnimation(openMotion) { editing = side }
+            Hand.press()
         } else if editing == side {
-            withAnimation(LT.Motion.expand(reduceMotion)) { editing = nil }
+            withAnimation(openMotion) { editing = nil }
         } else {
-            withAnimation(LT.Motion.expand(reduceMotion)) { editing = side }
-            selectionTicks += 1
+            withAnimation(openMotion) { editing = side }
+            Hand.tick()
         }
     }
 
@@ -775,20 +607,15 @@ struct LanguageDial: View {
         guard languagesEnabled else { return }
         let newSource = target
         let newTarget = source
-        swapTicks += 1
+        Hand.play(.swap)
         let active = editing == .source ? newSource : newTarget
         withAnimation(LT.Motion.swap(reduceMotion)) {
             source = newSource
             target = newTarget
             iconAngle += 180
-            swapProgress = 0
             drag = 0
-            position = CGFloat(DialLanguage.index(of: active))
+            position = nearest(DialLanguage.index(of: active))
         }
-    }
-
-    private func letterString(_ index: Int) -> String {
-        String(UnicodeScalar(65 + normalizedLetter(index))!)
     }
 
     private func normalizedLetter(_ index: Int) -> Int {
@@ -796,15 +623,114 @@ struct LanguageDial: View {
     }
 }
 
+/// 这一次触摸已经把环拖动了，松手时带出来的那一下点按不算。变了不用重画，所以不用 @State 的值。
+@MainActor
+private final class DialTouch {
+    /// 按下过几次。
+    var downs = 0
+    /// 手指都离开了。
+    var isAway = true
+    /// 这一次按下已经收过尾：迟来的移动、松手都不再算。
+    var isSettled = false
+    /// 正在拖的这一次从哪起手；替它收了尾、它自己还没说完的记在 `orphan`：下一次点按可能被并进它里面，都不算。
+    var start: CGPoint?
+    var orphan: CGPoint?
+    private var hasMoved = false
+    /// 手指还在上面时是 nil。
+    private var endedAt: Date?
+
+    func began() {
+        hasMoved = false
+        endedAt = nil
+    }
+
+    func moved() {
+        hasMoved = true
+        endedAt = nil
+    }
+
+    func ended() {
+        guard endedAt == nil else { return }
+        endedAt = Date()
+        #if DEBUG
+        // 测试用：刚松手主线程就卡住，点按送来得晚。
+        let stall = UserDefaults.standard.double(forKey: "LTDialStall")
+        if hasMoved, stall > 0 { Thread.sleep(forTimeInterval: stall) }
+        #endif
+    }
+
+    /// 点按跟着松手送来，主线程忙的时候会晚很多，所以不看过了多久：拖过以后的那一下就是松手带出来的，不算。
+    /// 再点会先「按下」，不受影响。旁白、切换控制点按没有「按下」，松手过一会儿就放行。
+    func takesTap() -> Bool {
+        guard hasMoved else { return true }
+        guard let endedAt else { return false }
+        if UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning {
+            return Date().timeIntervalSince(endedAt) > 0.35
+        }
+        hasMoved = false
+        return false
+    }
+}
+
+/// 测试用：`-LTDialLost YES` 当作手势没说松手；`-LTDialLog YES` 把几件事的先后写进文件。正式包里什么都不做。
+@MainActor
+private enum DialLog {
+    #if DEBUG
+    static let losesEnd = UserDefaults.standard.bool(forKey: "LTDialLost")
+    private static let isOn = UserDefaults.standard.bool(forKey: "LTDialLog")
+    private static let file = URL.documentsDirectory.appending(path: "dial.txt")
+    private static var text = ((try? String(contentsOf: file, encoding: .utf8)) ?? "") + "\n"
+    static func add(_ what: String) {
+        guard isOn else { return }
+        text += String(format: "%.3f%@ ", ProcessInfo.processInfo.systemUptime, what)
+        try? Data(text.utf8).write(to: file)
+    }
+    #else
+    static let losesEnd = false
+    static func add(_ what: String) {}
+    #endif
+}
+
+#if DEBUG
+/// 测试用（`-LTDialCount YES`）：拖了几次、都收了尾。模拟器有时晚几秒才把触摸交给 App，没收到就量，量的是没动过的样子。
+@MainActor
+@Observable
+private final class DialCount {
+    static let shared = DialCount()
+    static let isOn = UserDefaults.standard.bool(forKey: "LTDialCount")
+    var ends = 0
+}
+
+private struct DialCountView: View {
+    var body: some View {
+        if DialCount.isOn {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel("dial")
+                .accessibilityValue("\(DialCount.shared.ends)")
+                .accessibilityIdentifier("debug.dial")
+        }
+    }
+}
+#endif
+
 /// 只让转盘下半部接到拖动手势，问候语和菜单仍能点。
 private struct DialBandShape: Shape {
+    /// 只认语言名外沿以内的圆，圆外（两边的角落）算点在转盘外面。
+    var radius: CGFloat
+
     func path(in rect: CGRect) -> Path {
-        Path(CGRect(x: 0, y: rect.height * 0.58, width: rect.width, height: rect.height * 0.42))
+        let unit = rect.width / DialLayout.pageWidth
+        let radius = radius * unit
+        return Path(ellipseIn: CGRect(x: DialLayout.nameCenter.x * unit - radius,
+                                      y: DialLayout.nameCenter.y * unit - radius,
+                                      width: radius * 2, height: radius * 2))
     }
 }
 
 /// 透明底板不接点击，只有居中的控件接。避免 `.position()` 把命中区铺满整屏。
-/// 面对面底栏也用它摆控件。
+/// 底栏也用它摆控件。
 struct DialSpot<Content: View>: View {
     var center: CGPoint
     var board: CGSize
